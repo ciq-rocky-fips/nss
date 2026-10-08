@@ -65,6 +65,7 @@ SFTKFIPSAlgorithmList sftk_fips_mechs[] = {
 #define CKF_KPG CKF_GENERATE_KEY_PAIR
 #define CKF_GEN CKF_GENERATE
 #define CKF_SGN (CKF_SIGN | CKF_VERIFY)
+#define CKF_KEM (CKF_ENCAPSULATE | CKF_DECAPSULATE)
 #define CKF_ENC (CKF_ENCRYPT | CKF_DECRYPT )
 #define CKF_ECW (CKF_ENCRYPT | CKF_DECRYPT | CKF_WRAP | CKF_UNWRAP)
 #define CKF_WRP (CKF_WRAP | CKF_UNWRAP)
@@ -120,7 +121,7 @@ SFTKFIPSAlgorithmList sftk_fips_mechs[] = {
     { CKM_ML_DSA, { CK_ALL_KEY, CKF_SGN },  CK_ALL_STEP, SFTKFIPSNone },
     /* only allowed keys are implented for ML_KEM */
     { CKM_ML_KEM_KEY_PAIR_GEN, { CK_ALL_KEY, CKF_KPG }, CK_ALL_STEP, SFTKFIPSMLKEM },
-    { CKM_ML_KEM, { CK_ALL_KEY, CKF_SGN },  CK_ALL_STEP, SFTKFIPSMLKEM },
+    { CKM_ML_KEM, { CK_ALL_KEY, CKF_KEM },  CK_ALL_STEP, SFTKFIPSMLKEM },
     /* ------------------------- RC2 Operations --------------------------- */
     /* ------------------------- AES Operations --------------------------- */
     { CKM_AES_KEY_GEN, { AES_FB_KEY, CKF_GEN }, AES_FB_STEP, SFTKFIPSNone },
