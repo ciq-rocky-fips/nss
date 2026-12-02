@@ -9594,14 +9594,19 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
             /* make sure this is fully fips approved, and mark it
              * unapproved if not. Concatenation is only approved when it
              * forms a hybrid shared secret Z' = Z || T (SP 800-56C Rev. 2)
-             * that will feed an approved KDF: both halves must be FIPS
-             * approved key agreement / KEM outputs (ECDH, DH or ML-KEM),
-             * as in the TLS 1.3 secp256r1mlkem768 and secp384r1mlkem1024
-             * key exchanges. Concatenating any other keys (imported,
+             * that will feed an approved KDF:
+             *  - the base key Z must be a FIPS approved key agreement / KEM
+             *    output (ECDH, DH or ML-KEM). Its FIPS status was already
+             *    checked against the algorithm table above.
+             *  - the appended key T must also be a key agreement / KEM
+             *    output, but need not be approved: SP 800-56C Rev. 2 allows
+             *    T to come from any method, with no security claimed for it.
+             * This approves the TLS 1.3 hybrids secp256r1mlkem768 and
+             * secp384r1mlkem1024 (ECDH || ML-KEM) and mlkem768x25519
+             * (ML-KEM || X25519). Concatenating any other keys (imported,
              * generated, or KDF output) is not approved. */
             if (sftk_hasFIPS(key)) {
-                sftk_setFIPS(key, sftk_hasFIPS(paramKey) &&
-                                  (sourceKey->source == SFTK_SOURCE_KEA) &&
+                sftk_setFIPS(key, (sourceKey->source == SFTK_SOURCE_KEA) &&
                                   (paramKey->source == SFTK_SOURCE_KEA));
             }
             sftk_FreeAttribute(att2);
