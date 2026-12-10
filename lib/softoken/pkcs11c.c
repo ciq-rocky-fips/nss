@@ -7975,6 +7975,7 @@ sftk_HKDF(CK_HKDF_PARAMS_PTR params, CK_SESSION_HANDLE hSession,
         HMACContext *hmac;
         unsigned int bufLen;
         SFTKSource saltKeySource = SFTK_SOURCE_DEFAULT;
+        PRBool saltKeyIsFIPS = PR_FALSE;
 
         switch (params->ulSaltType) {
             case CKF_HKDF_SALT_NULL:
@@ -8013,6 +8014,7 @@ sftk_HKDF(CK_HKDF_PARAMS_PTR params, CK_SESSION_HANDLE hSession,
                                                        keySize*PR_BITS_PER_BYTE);
                 }
                 saltKeySource = saltKey->source;
+                saltKeyIsFIPS = saltKey->isFIPS;
                 saltKey_att = sftk_FindAttribute(saltKey, CKA_VALUE);
                 if (saltKey_att == NULL) {
                     sftk_FreeObject(saltKey);
@@ -8033,6 +8035,10 @@ sftk_HKDF(CK_HKDF_PARAMS_PTR params, CK_SESSION_HANDLE hSession,
             /* case one: mix the kea with a previous or default
              * salt */
             if ((sourceKey->source == SFTK_SOURCE_KEA) &&
+                /* the KEA output itself must be approved (e.g. not
+                 * standalone X25519). The salt key must not be able
+                 * to rescue a non-approved KEA secret. */
+                sourceKey->isFIPS &&
                 (saltKeySource == SFTK_SOURCE_HKDF_EXPAND) &&
                 (saltLen == rawHash->length)) {
                 fipsOK = PR_TRUE;
@@ -8042,6 +8048,12 @@ sftk_HKDF(CK_HKDF_PARAMS_PTR params, CK_SESSION_HANDLE hSession,
                 (NSS_SecureMemcmpZero(sourceKeyBytes, sourceKeyLen) == 0) &&
                 (sourceKeyLen == rawHash->length) &&
                 (saltKeySource == SFTK_SOURCE_HKDF_EXPAND) &&
+                /* the salt carries all the secret material here (the
+                 * base key is all zeros), so it must itself be approved.
+                 * Otherwise a TLS 1.3 master secret derived from a
+                 * non-approved handshake secret (e.g. standalone X25519)
+                 * would be marked approved. */
+                saltKeyIsFIPS &&
                 (saltLen == rawHash->length)) {
                 fipsOK = PR_TRUE;
             }
