@@ -8415,6 +8415,10 @@ sftk_HKDF(CK_HKDF_PARAMS_PTR params, CK_SESSION_HANDLE hSession,
             /* case one: mix the kea with a previous or default
              * salt */
             if ((sourceKey->source == SFTK_SOURCE_KEA) &&
+                /* the KEA output itself must be approved (e.g. not
+                 * standalone X25519). The salt key must not be able
+                 * to rescue a non-approved KEA secret. */
+                sftk_hasFIPS(sourceKey) &&
                 (saltKeySource == SFTK_SOURCE_HKDF_EXPAND) &&
                 (saltLen == rawHash->length)) {
                 fipsOK = PR_TRUE;
