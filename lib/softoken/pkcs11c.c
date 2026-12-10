@@ -9608,10 +9608,15 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
              * This approves the TLS 1.3 hybrids secp256r1mlkem768 and
              * secp384r1mlkem1024 (ECDH || ML-KEM) and mlkem768x25519
              * (ML-KEM || X25519). Concatenating any other keys (imported,
-             * generated, or KDF output) is not approved. */
+             * generated, or KDF output) is not approved.
+             *  - the result must be the full, untruncated Z || T. A
+             *    truncated value (a CKA_VALUE_LEN, or a key type length,
+             *    shorter than the concatenation) is not the hybrid shared
+             *    secret, and could drop some or all of T, or part of Z. */
             if (sftk_hasFIPS(key)) {
                 sftk_setFIPS(key, (sourceKey->source == SFTK_SOURCE_KEA) &&
-                                  (paramKey->source == SFTK_SOURCE_KEA));
+                                  (paramKey->source == SFTK_SOURCE_KEA) &&
+                                  (keySize == tmpKeySize));
             }
             sftk_FreeAttribute(att2);
             sftk_FreeObject(paramKey);
