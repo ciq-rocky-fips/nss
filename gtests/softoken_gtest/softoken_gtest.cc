@@ -1406,6 +1406,281 @@ TEST_F(SoftokenFipsObjectTest, MlKemEncapsulateDecapsulateIsFips) {
   EXPECT_EQ(PR_TRUE,
             PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, decSecret.get()));
 }
+
+// Replay of the TLS 1.3 key schedule as libssl drives it through PKCS #11
+// (tls13con.c / tls13hkdf.c), for the key exchange groups below. The FIPS
+// indicator is recorded after every step so the point at which a non-approved
+// component taints (or fails to taint) the schedule is visible. The test
+// asserts on the AES-GCM message contexts built from both the client handshake
+// traffic key and the client application traffic key. The latter is what
+// ssl_isFIPS() (and so SSLChannelInfo.isFIPS) reports once the handshake is
+// complete, and is derived via the master secret extract, which must not
+// re-approve a schedule whose handshake secret was non-approved.
+enum class Tls13Group {
+  kSecp256r1,         // ECDHE P-256 alone (approved control)
+  kX25519,            // ECDHE X25519 alone
+  kSecp256r1Mlkem768, // hybrid, ECDH secret first
+  kMlkem768X25519,    // hybrid, ML-KEM secret first
+  kX25519FirstMlkem,  // negative: non-approved X25519 secret first
+  kSecp384r1Mlkem1024, // hybrid, P-384 ECDH secret first, ML-KEM-1024
+};
+
+struct Tls13FipsCase {
+  Tls13Group group;
+  const char *name;
+  PRBool expectFips;
+};
+
+static std::ostream &operator<<(std::ostream &os, const Tls13FipsCase &c) {
+  return os << c.name;
+}
+
+static void GenEcKeyPair(PK11SlotInfo *slot, SECOidTag curve,
+                         ScopedSECKEYPrivateKey &priv, ScopedSECKEYPublicKey &pub,
+                         CK_MECHANISM_TYPE mech = CKM_EC_KEY_PAIR_GEN) {
+  SECOidData *oid = SECOID_FindOIDByTag(curve);
+  ASSERT_TRUE(oid);
+  std::vector<uint8_t> buf(2 + oid->oid.len);
+  buf[0] = SEC_ASN1_OBJECT_ID;
+  buf[1] = oid->oid.len;
+  memcpy(buf.data() + 2, oid->oid.data, oid->oid.len);
+  SECItem ecParams = {siBuffer, buf.data(), (unsigned)buf.size()};
+  SECKEYPublicKey *pubRaw = nullptr;
+  // FIPS-mode libssl uses SECKEY_CreateECPrivateKey -> CKM_EC_KEY_PAIR_GEN.
+  priv.reset(PK11_GenerateKeyPair(slot, mech, &ecParams,
+                                  &pubRaw, PR_FALSE, PR_TRUE, nullptr));
+  pub.reset(pubRaw);
+  ASSERT_TRUE(priv) << PORT_ErrorToName(PORT_GetError());
+  ASSERT_TRUE(pub);
+}
+
+class SoftokenFipsTls13Test
+    : public SoftokenFipsObjectTest,
+      public ::testing::WithParamInterface<Tls13FipsCase> {
+ protected:
+  static PRBool Fips(PK11SymKey *k) {
+    return PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, k);
+  }
+
+  // tls13_HkdfExtract(): salt is a key handle (or NULL), ikm is the base key.
+  static PK11SymKey *Extract(PK11SymKey *salt, PK11SymKey *ikm) {
+    CK_HKDF_PARAMS params = {};
+    params.bExtract = CK_TRUE;
+    params.bExpand = CK_FALSE;
+    params.prfHashMechanism = CKM_SHA256;
+    if (salt) {
+      params.ulSaltType = CKF_HKDF_SALT_KEY;
+      params.hSaltKey = PK11_GetSymKeyHandle(salt);
+    } else {
+      params.ulSaltType = CKF_HKDF_SALT_NULL;
+      params.hSaltKey = CK_INVALID_HANDLE;
+    }
+    SECItem p = {siBuffer, (unsigned char *)&params, sizeof(params)};
+    return PK11_Derive(ikm, CKM_HKDF_DERIVE, &p, CKM_HKDF_DERIVE, CKA_DERIVE,
+                       0);
+  }
+
+  // tls13_HkdfExpandLabelGeneral() with the "tls13 " prefix.
+  static PK11SymKey *ExpandLabel(PK11SymKey *prk, const char *label,
+                                 const uint8_t *hash, unsigned hashLen,
+                                 CK_MECHANISM_TYPE target, unsigned keySize) {
+    std::vector<uint8_t> info;
+    std::string full = std::string("tls13 ") + label;
+    info.push_back(keySize >> 8);
+    info.push_back(keySize & 0xff);
+    info.push_back(full.size());
+    info.insert(info.end(), full.begin(), full.end());
+    info.push_back(hashLen);
+    info.insert(info.end(), hash, hash + hashLen);
+
+    CK_HKDF_PARAMS params = {};
+    params.bExtract = CK_FALSE;
+    params.bExpand = CK_TRUE;
+    params.prfHashMechanism = CKM_SHA256;
+    params.pInfo = info.data();
+    params.ulInfoLen = info.size();
+    SECItem p = {siBuffer, (unsigned char *)&params, sizeof(params)};
+    return PK11_DeriveWithFlags(prk, CKM_HKDF_DERIVE, &p, target, CKA_DERIVE,
+                                keySize, CKF_SIGN | CKF_VERIFY);
+  }
+
+};
+
+TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
+  const Tls13FipsCase &tc = GetParam();
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  bool hasEc = true;
+  bool hasKem = tc.group == Tls13Group::kSecp256r1Mlkem768 ||
+                tc.group == Tls13Group::kMlkem768X25519 ||
+                tc.group == Tls13Group::kX25519FirstMlkem ||
+                tc.group == Tls13Group::kSecp384r1Mlkem1024;
+  SECOidTag curve = SEC_OID_SECG_EC_SECP256R1;
+  if (tc.group == Tls13Group::kX25519 ||
+      tc.group == Tls13Group::kMlkem768X25519 ||
+      tc.group == Tls13Group::kX25519FirstMlkem) {
+    curve = SEC_OID_CURVE25519;
+  } else if (tc.group == Tls13Group::kSecp384r1Mlkem1024) {
+    curve = SEC_OID_SECG_EC_SECP384R1;
+  }
+  CK_ML_KEM_PARAMETER_SET_TYPE paramSet =
+      (tc.group == Tls13Group::kSecp384r1Mlkem1024) ? CKP_ML_KEM_1024
+                                                    : CKP_ML_KEM_768;
+
+  // Early secret: HKDF-Extract(0, 0) with a zero data key, then
+  // Derive-Secret(., "derived", "").
+  static const uint8_t zeros[32] = {0};
+  SECItem zeroItem = {siBuffer, const_cast<uint8_t *>(zeros), sizeof(zeros)};
+  ScopedPK11SymKey zeroKey(PK11_ImportDataKey(
+      slot.get(), CKM_HKDF_DERIVE, PK11_OriginUnwrap, CKA_DERIVE, &zeroItem,
+      nullptr));
+  ASSERT_TRUE(zeroKey);
+  ScopedPK11SymKey early(Extract(nullptr, zeroKey.get()));
+  ASSERT_TRUE(early);
+  uint8_t emptyHash[32];
+  ASSERT_EQ(SECSuccess, PK11_HashBuf(SEC_OID_SHA256, emptyHash,
+                                     (const unsigned char *)"", 0));
+  ScopedPK11SymKey derived(ExpandLabel(early.get(), "derived", emptyHash, 32,
+                                       CKM_HKDF_DERIVE, 32));
+  ASSERT_TRUE(derived);
+  std::cerr << tc.name << ": early=" << Fips(early.get())
+            << " derived=" << Fips(derived.get()) << std::endl;
+  // The schedule up to here does not depend on the group. Note that the early
+  // and derived secrets are expected to be non-approved: sftk_HKDF() only
+  // approves an extract whose base key is an approved key-agreement output, or
+  // a zero CKO_DATA key with an approved HKDF-expand salt, and a NULL salt is
+  // neither. The handshake secret regains approval from an approved (EC)DHE
+  // base key; the salt key's own indicator is not consulted there.
+
+  // (EC)DHE component, as tls13_HandleKeyShare() does it.
+  ScopedPK11SymKey dhe;
+  if (hasEc) {
+    ScopedSECKEYPrivateKey cPriv, sPriv;
+    ScopedSECKEYPublicKey cPub, sPub;
+    GenEcKeyPair(slot.get(), curve, cPriv, cPub);
+    GenEcKeyPair(slot.get(), curve, sPriv, sPub);
+    std::cerr << tc.name << ": ecKeyPair=" <<
+        PK11_ObjectGetFIPSStatus(PK11_TypePrivKey, sPriv.get()) << std::endl;
+    dhe.reset(PK11_PubDeriveWithKDF(sPriv.get(), cPub.get(), PR_FALSE, nullptr,
+                                    nullptr, CKM_ECDH1_DERIVE, CKM_HKDF_DERIVE,
+                                    CKA_DERIVE, 0, CKD_NULL, nullptr,
+                                    nullptr));
+    ASSERT_TRUE(dhe) << PORT_ErrorToName(PORT_GetError());
+    std::cerr << tc.name << ": ecdh=" << Fips(dhe.get()) << std::endl;
+  }
+
+  // ML-KEM component, as tls13_HandleKEMKey() (server, encapsulate) does it.
+  ScopedPK11SymKey kem;
+  if (hasKem) {
+    SECKEYPublicKey *pubRaw = nullptr;
+    ScopedSECKEYPrivateKey priv(
+        PK11_GenerateKeyPair(slot.get(), CKM_ML_KEM_KEY_PAIR_GEN, &paramSet,
+                             &pubRaw, PR_FALSE, PR_TRUE, nullptr));
+    ScopedSECKEYPublicKey pub(pubRaw);
+    ASSERT_TRUE(priv);
+    PK11SymKey *kemRaw = nullptr;
+    SECItem *ctRaw = nullptr;
+    ASSERT_EQ(SECSuccess,
+              PK11_Encapsulate(pub.get(), CKM_HKDF_DERIVE, PK11_ATTR_SESSION,
+                               CKF_DERIVE, &kemRaw, &ctRaw));
+    kem.reset(kemRaw);
+    ScopedSECItem ct(ctRaw);
+    std::cerr << tc.name << ": mlkem=" << Fips(kem.get()) << std::endl;
+  }
+
+  // Combine, as tls13_HandleClientKeyShare() / tls13_HandleServerKeyShare().
+  ScopedPK11SymKey shared;
+  switch (tc.group) {
+    case Tls13Group::kSecp256r1:
+    case Tls13Group::kX25519:
+      shared.reset(PK11_ReferenceSymKey(dhe.get()));
+      break;
+    case Tls13Group::kMlkem768X25519:
+      shared.reset(PK11_ConcatSymKeys(kem.get(), dhe.get(), CKM_HKDF_DERIVE,
+                                      CKA_DERIVE));
+      break;
+    case Tls13Group::kSecp256r1Mlkem768:
+    case Tls13Group::kSecp384r1Mlkem1024:
+    case Tls13Group::kX25519FirstMlkem:
+      shared.reset(PK11_ConcatSymKeys(dhe.get(), kem.get(), CKM_HKDF_DERIVE,
+                                      CKA_DERIVE));
+      break;
+  }
+  ASSERT_TRUE(shared);
+  std::cerr << tc.name << ": sharedSecret=" << Fips(shared.get())
+            << std::endl;
+
+  // Handshake Secret = HKDF-Extract(derived, shared).
+  ScopedPK11SymKey hs(Extract(derived.get(), shared.get()));
+  ASSERT_TRUE(hs);
+  // Client handshake traffic secret and its AES-128-GCM write key.
+  uint8_t transcript[32];
+  memset(transcript, 0x5a, sizeof(transcript));
+  ScopedPK11SymKey chts(ExpandLabel(hs.get(), "c hs traffic", transcript, 32,
+                                    CKM_HKDF_DERIVE, 32));
+  ASSERT_TRUE(chts);
+  ScopedPK11SymKey trafficKey(
+      ExpandLabel(chts.get(), "key", nullptr, 0, CKM_AES_GCM, 16));
+  ASSERT_TRUE(trafficKey);
+  SECItem iv = {siBuffer, nullptr, 0};
+  ScopedPK11Context ctx(PK11_CreateContextBySymKey(
+      CKM_AES_GCM, CKA_NSS_MESSAGE | CKA_ENCRYPT, trafficKey.get(), &iv));
+  ASSERT_TRUE(ctx);
+  PRBool ctxFips = PK11_ContextGetFIPSStatus(ctx.get());
+  std::cerr << tc.name << ": handshakeSecret=" << Fips(hs.get())
+            << " cHsTraffic=" << Fips(chts.get())
+            << " trafficKey=" << Fips(trafficKey.get())
+            << " gcmContext=" << ctxFips << std::endl;
+  EXPECT_EQ(tc.expectFips, ctxFips);
+
+  // Master Secret = HKDF-Extract(Derive-Secret(hs, "derived", ""), 0), as in
+  // tls13_ComputeHandshakeSecrets(). The application traffic keys come from
+  // here, and they are what ssl_isFIPS() / SSLChannelInfo.isFIPS report once
+  // the handshake is complete.
+  ScopedPK11SymKey derived2(ExpandLabel(hs.get(), "derived", emptyHash, 32,
+                                        CKM_HKDF_DERIVE, 32));
+  ASSERT_TRUE(derived2);
+  ScopedPK11SymKey zeroKey2(PK11_ImportDataKey(
+      slot.get(), CKM_HKDF_DERIVE, PK11_OriginUnwrap, CKA_DERIVE, &zeroItem,
+      nullptr));
+  ASSERT_TRUE(zeroKey2);
+  ScopedPK11SymKey master(Extract(derived2.get(), zeroKey2.get()));
+  ASSERT_TRUE(master);
+  ScopedPK11SymKey cats(ExpandLabel(master.get(), "c ap traffic", transcript,
+                                    32, CKM_HKDF_DERIVE, 32));
+  ASSERT_TRUE(cats);
+  ScopedPK11SymKey appKey(
+      ExpandLabel(cats.get(), "key", nullptr, 0, CKM_AES_GCM, 16));
+  ASSERT_TRUE(appKey);
+  ScopedPK11Context appCtx(PK11_CreateContextBySymKey(
+      CKM_AES_GCM, CKA_NSS_MESSAGE | CKA_ENCRYPT, appKey.get(), &iv));
+  ASSERT_TRUE(appCtx);
+  PRBool appCtxFips = PK11_ContextGetFIPSStatus(appCtx.get());
+  std::cerr << tc.name << ": derived2=" << Fips(derived2.get())
+            << " zeroKey=" << Fips(zeroKey2.get())
+            << " master=" << Fips(master.get())
+            << " cApTraffic=" << Fips(cats.get())
+            << " appKey=" << Fips(appKey.get())
+            << " appGcmContext=" << appCtxFips << std::endl;
+  EXPECT_EQ(tc.expectFips, appCtxFips);
+}
+
+// P-256 is approved; X25519 alone is not. The hybrids are approved because
+// the leading component of the concatenated shared secret (P-256 or P-384
+// ECDH, or ML-KEM) is an approved key-establishment output.
+static const Tls13FipsCase kTls13FipsCases[] = {
+    {Tls13Group::kSecp256r1, "secp256r1", PR_TRUE},
+    {Tls13Group::kX25519, "x25519", PR_FALSE},
+    {Tls13Group::kSecp256r1Mlkem768, "secp256r1mlkem768", PR_TRUE},
+    {Tls13Group::kMlkem768X25519, "mlkem768x25519", PR_TRUE},
+    {Tls13Group::kSecp384r1Mlkem1024, "secp384r1mlkem1024", PR_TRUE},
+    // Not a TLS group: the approved secret must be the leading component.
+    {Tls13Group::kX25519FirstMlkem, "x25519_then_mlkem768", PR_FALSE},
+};
+
+INSTANTIATE_TEST_SUITE_P(Tls13Groups, SoftokenFipsTls13Test,
+                         ::testing::ValuesIn(kTls13FipsCases));
 #endif
 
 }  // namespace nss_test
