@@ -9211,6 +9211,27 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
             PORT_ZFree(buf, tmpKeySize);
             /* preserve the source of the original base key */
             /* key->source = sourceKey->source; */
+
+            /* Hybrid key establishment (e.g. TLS 1.3 X25519MLKEM768,
+             * SecP256r1MLKEM768). CKM_CONCATENATE_BASE_AND_KEY is not itself
+             * an approved algorithm, so key->isFIPS is FALSE at this point.
+             * Per SP 800-56C r2 (Z' = Z || T), the concatenation is an
+             * approved shared secret when the leading component Z (the base
+             * key) is the output of an approved key-establishment scheme.
+             * The trailing component T (the parameter key) may come from a
+             * non-approved scheme (e.g. X25519), but must still be a key
+             * establishment output. Only the full, untruncated value
+             * qualifies. The result is marked as a KEA output so that a
+             * following TLS 1.3 HKDF-Extract keeps the indicator. Standalone
+             * non-approved KEA outputs are unaffected. */
+            if (crv == CKR_OK && isFIPS &&
+                sourceKey->isFIPS &&
+                (sourceKey->source == SFTK_SOURCE_KEA) &&
+                (paramKey->source == SFTK_SOURCE_KEA) &&
+                (keySize == tmpKeySize)) {
+                key->isFIPS = PR_TRUE;
+                key->source = SFTK_SOURCE_KEA;
+            }
             sftk_FreeAttribute(att2);
             sftk_FreeObject(paramKey);
             break;
