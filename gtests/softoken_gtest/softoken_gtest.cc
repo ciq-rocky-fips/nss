@@ -1722,8 +1722,9 @@ TEST_F(SoftokenFipsSignTest, EcdsaP256IsFips) {
 // NSC_EncapsulateKey / NSC_DecapsulateKey must update the session's "last
 // operation" FIPS indicator (CKT_NSS_SESSION_LAST_CHECK), not just the FIPS
 // state of the resulting shared-secret key object. Each KEM test first runs a
-// non-approved digest (SHA-1), and every KEM operation here is approved, so a
-// stale indicator left over from the digest is detected.
+// digest whose approval state is the opposite of the KEM that follows (SHA-256
+// approved, SHA-1 not), so a stale indicator left over from the digest is
+// detected.
 //
 // The PK11 KEM wrappers run on the shared secret's own session, which no
 // public PK11 call queries, so these tests drive the session directly through
@@ -1731,9 +1732,10 @@ TEST_F(SoftokenFipsSignTest, EcdsaP256IsFips) {
 // C_DecapsulateKey, the path PK11_Encapsulate() takes; the FIPS token does not
 // export the "Vendor NSS KEM Interface") and the module's FIPS indicator
 // function. Both CKM_ML_KEM and the vendor CKM_NSS_ML_KEM are
-// approved for encapsulate/decapsulate in fips_algorithms.h. There is no
-// non-approved KEM operation on an ML-KEM key in FIPS mode to test the
-// opposite direction with (CKM_NSS_KYBER is disabled).
+// approved for encapsulate/decapsulate in fips_algorithms.h, so the
+// non-approved KEM operations use a key pair from the vendor
+// CKM_NSS_ML_KEM_KEY_PAIR_GEN, which is not approved (no pairwise consistency
+// check). A KEM operation on a non-approved key is itself non-approved.
 class SoftokenFipsKemSessionTest : public SoftokenFipsObjectTest {
  protected:
   static const size_t kMlKem768CiphertextLen = 1088;
@@ -1770,12 +1772,29 @@ class SoftokenFipsKemSessionTest : public SoftokenFipsObjectTest {
     pub_.reset(pubRaw);
     ASSERT_TRUE(priv_) << PORT_ErrorToName(PORT_GetError());
     ASSERT_TRUE(pub_);
+
+    pubRaw = nullptr;
+    nssPriv_.reset(PK11_GenerateKeyPair(slot_.get(),
+                                        CKM_NSS_ML_KEM_KEY_PAIR_GEN, &paramSet,
+                                        &pubRaw, PR_FALSE, PR_TRUE, nullptr));
+    nssPub_.reset(pubRaw);
+    ASSERT_TRUE(nssPriv_) << PORT_ErrorToName(PORT_GetError());
+    ASSERT_TRUE(nssPub_);
+    // Precondition: the vendor key pair is non-approved, the standard one is.
+    ASSERT_EQ(PR_FALSE,
+              PK11_ObjectGetFIPSStatus(PK11_TypePrivKey, nssPriv_.get()));
+    ASSERT_EQ(PR_FALSE,
+              PK11_ObjectGetFIPSStatus(PK11_TypePubKey, nssPub_.get()));
+    ASSERT_EQ(PR_TRUE, PK11_ObjectGetFIPSStatus(PK11_TypePrivKey, priv_.get()));
+    ASSERT_EQ(PR_TRUE, PK11_ObjectGetFIPSStatus(PK11_TypePubKey, pub_.get()));
   }
 
   virtual void TearDown() {
     if (funcs_ && session_ != CK_INVALID_HANDLE) {
       funcs_->C_CloseSession(session_);
     }
+    nssPriv_.reset();
+    nssPub_.reset();
     priv_.reset();
     pub_.reset();
     slot_.reset();
@@ -1807,7 +1826,7 @@ class SoftokenFipsKemSessionTest : public SoftokenFipsObjectTest {
   }
 
   CK_RV Encapsulate(CK_MECHANISM_TYPE type, uint8_t *ct, CK_ULONG *ctLen,
-                    CK_OBJECT_HANDLE *key) {
+                    CK_OBJECT_HANDLE *key, SECKEYPublicKey *pub = nullptr) {
     CK_MECHANISM mech = {type, nullptr, 0};
     CK_OBJECT_CLASS cls = CKO_SECRET_KEY;
     CK_KEY_TYPE keyType = CKK_GENERIC_SECRET;
@@ -1815,12 +1834,15 @@ class SoftokenFipsKemSessionTest : public SoftokenFipsObjectTest {
     CK_ATTRIBUTE tmpl[] = {{CKA_CLASS, &cls, sizeof(cls)},
                            {CKA_KEY_TYPE, &keyType, sizeof(keyType)},
                            {CKA_DERIVE, &ckTrue, sizeof(ckTrue)}};
-    return funcs_->C_EncapsulateKey(session_, &mech, pub_->pkcs11ID, tmpl,
+    if (!pub) {
+      pub = pub_.get();
+    }
+    return funcs_->C_EncapsulateKey(session_, &mech, pub->pkcs11ID, tmpl,
                                     PR_ARRAY_SIZE(tmpl), ct, ctLen, key);
   }
 
   CK_RV Decapsulate(CK_MECHANISM_TYPE type, uint8_t *ct, CK_ULONG ctLen,
-                    CK_OBJECT_HANDLE *key) {
+                    CK_OBJECT_HANDLE *key, SECKEYPrivateKey *priv = nullptr) {
     CK_MECHANISM mech = {type, nullptr, 0};
     CK_OBJECT_CLASS cls = CKO_SECRET_KEY;
     CK_KEY_TYPE keyType = CKK_GENERIC_SECRET;
@@ -1828,17 +1850,53 @@ class SoftokenFipsKemSessionTest : public SoftokenFipsObjectTest {
     CK_ATTRIBUTE tmpl[] = {{CKA_CLASS, &cls, sizeof(cls)},
                            {CKA_KEY_TYPE, &keyType, sizeof(keyType)},
                            {CKA_DERIVE, &ckTrue, sizeof(ckTrue)}};
-    return funcs_->C_DecapsulateKey(session_, &mech, priv_->pkcs11ID, tmpl,
+    if (!priv) {
+      priv = priv_.get();
+    }
+    return funcs_->C_DecapsulateKey(session_, &mech, priv->pkcs11ID, tmpl,
                                     PR_ARRAY_SIZE(tmpl), ct, ctLen, key);
   }
 
   ScopedPK11SlotInfo slot_;
   ScopedSECKEYPrivateKey priv_;
   ScopedSECKEYPublicKey pub_;
+  // From CKM_NSS_ML_KEM_KEY_PAIR_GEN, so non-approved.
+  ScopedSECKEYPrivateKey nssPriv_;
+  ScopedSECKEYPublicKey nssPub_;
   CK_FUNCTION_LIST_3_2_PTR funcs_ = nullptr;
   CK_NSS_GetFIPSStatus fipsIndicator_ = nullptr;
   CK_SESSION_HANDLE session_ = CK_INVALID_HANDLE;
 };
+
+// Approved digest, then an encapsulation with a non-approved key: the session
+// must not keep reporting the digest's approved state.
+TEST_F(SoftokenFipsKemSessionTest, NonApprovedEncapsulateAfterApproved) {
+  Digest(CKM_SHA256);
+  ASSERT_EQ(CKS_NSS_FIPS_OK, LastOpState());
+
+  uint8_t ct[kMlKem768CiphertextLen];
+  CK_ULONG ctLen = sizeof(ct);
+  CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+  ASSERT_EQ(CKR_OK, Encapsulate(CKM_ML_KEM, ct, &ctLen, &key, nssPub_.get()));
+  EXPECT_EQ(CKS_NSS_FIPS_NOT_OK, KeyState(key));
+  EXPECT_EQ(CKS_NSS_FIPS_NOT_OK, LastOpState());
+}
+
+TEST_F(SoftokenFipsKemSessionTest, NonApprovedDecapsulateAfterApproved) {
+  uint8_t ct[kMlKem768CiphertextLen];
+  CK_ULONG ctLen = sizeof(ct);
+  CK_OBJECT_HANDLE encKey = CK_INVALID_HANDLE;
+  ASSERT_EQ(CKR_OK,
+            Encapsulate(CKM_ML_KEM, ct, &ctLen, &encKey, nssPub_.get()));
+
+  Digest(CKM_SHA256);
+  ASSERT_EQ(CKS_NSS_FIPS_OK, LastOpState());
+
+  CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+  ASSERT_EQ(CKR_OK, Decapsulate(CKM_ML_KEM, ct, ctLen, &key, nssPriv_.get()));
+  EXPECT_EQ(CKS_NSS_FIPS_NOT_OK, KeyState(key));
+  EXPECT_EQ(CKS_NSS_FIPS_NOT_OK, LastOpState());
+}
 
 // Non-approved digest, then a CKM_NSS_ML_KEM encapsulation, which
 // fips_algorithms.h lists as approved: the session must report it approved.
