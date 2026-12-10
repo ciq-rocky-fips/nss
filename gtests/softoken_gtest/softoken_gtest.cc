@@ -1187,6 +1187,7 @@ enum class Tls13Group {
   kMlkem768X25519,    // hybrid, ML-KEM secret first
   kX25519FirstMlkem,  // negative: non-approved X25519 secret first
   kMlkem1024,         // standalone ML-KEM-1024, no (EC)DH component
+  kMlkem768,          // standalone ML-KEM-768, no (EC)DH component
 };
 
 struct Tls13FipsCase {
@@ -1275,11 +1276,13 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
   ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
   ASSERT_TRUE(slot);
 
-  bool hasEc = tc.group != Tls13Group::kMlkem1024;
+  bool hasEc = tc.group != Tls13Group::kMlkem1024 &&
+               tc.group != Tls13Group::kMlkem768;
   bool hasKem = tc.group == Tls13Group::kSecp256r1Mlkem768 ||
                 tc.group == Tls13Group::kMlkem768X25519 ||
                 tc.group == Tls13Group::kX25519FirstMlkem ||
-                tc.group == Tls13Group::kMlkem1024;
+                tc.group == Tls13Group::kMlkem1024 ||
+                tc.group == Tls13Group::kMlkem768;
   SECOidTag curve = (tc.group == Tls13Group::kX25519 ||
                      tc.group == Tls13Group::kMlkem768X25519 ||
                      tc.group == Tls13Group::kX25519FirstMlkem)
@@ -1357,6 +1360,7 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
       shared.reset(PK11_ReferenceSymKey(dhe.get()));
       break;
     case Tls13Group::kMlkem1024:
+    case Tls13Group::kMlkem768:
       shared.reset(PK11_ReferenceSymKey(kem.get()));
       break;
     case Tls13Group::kMlkem768X25519:
@@ -1440,6 +1444,7 @@ static const Tls13FipsCase kTls13FipsCases[] = {
     {Tls13Group::kX25519FirstMlkem, "x25519_then_mlkem768", PR_FALSE},
     // Standalone ML-KEM: the approved KEM secret is used directly.
     {Tls13Group::kMlkem1024, "mlkem1024", PR_TRUE},
+    {Tls13Group::kMlkem768, "mlkem768", PR_TRUE},
 };
 
 INSTANTIATE_TEST_SUITE_P(Tls13Groups, SoftokenFipsTls13Test,
