@@ -1026,6 +1026,156 @@ TEST_P(SoftokenFipsDhValidate, DhVectors) {
   }
 }
 
+// FIPS indicator for HKDF-Extract in the TLS 1.3 key schedule, driven through
+// PKCS #11 the way libssl does it (tls13hkdf.c).
+class SoftokenFipsHkdfTest : public SoftokenFipsTest {
+ protected:
+  SoftokenFipsHkdfTest() : SoftokenFipsTest("SoftokenFipsHkdfTest.d-") {}
+
+  virtual void SetUp() {
+    SoftokenFipsTest::SetUp();
+
+    // FIPS crypto operations (including key generation) require an
+    // authenticated session.
+    ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+    ASSERT_TRUE(slot);
+    ASSERT_EQ(SECSuccess, PK11_InitPin(slot.get(), nullptr, ""));
+    ASSERT_EQ(SECSuccess, PK11_Authenticate(slot.get(), PR_FALSE, nullptr));
+  }
+
+  static PRBool Fips(PK11SymKey *k) {
+    return PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, k);
+  }
+
+  // tls13_HkdfExtract(): salt is a key handle (or NULL), ikm is the base key.
+  static PK11SymKey *Extract(PK11SymKey *salt, PK11SymKey *ikm) {
+    CK_HKDF_PARAMS params = {};
+    params.bExtract = CK_TRUE;
+    params.bExpand = CK_FALSE;
+    params.prfHashMechanism = CKM_SHA256;
+    if (salt) {
+      params.ulSaltType = CKF_HKDF_SALT_KEY;
+      params.hSaltKey = PK11_GetSymKeyHandle(salt);
+    } else {
+      params.ulSaltType = CKF_HKDF_SALT_NULL;
+      params.hSaltKey = CK_INVALID_HANDLE;
+    }
+    SECItem p = {siBuffer, (unsigned char *)&params, sizeof(params)};
+    return PK11_Derive(ikm, CKM_HKDF_DERIVE, &p, CKM_HKDF_DERIVE, CKA_DERIVE,
+                       0);
+  }
+
+  // tls13_HkdfExpandLabelGeneral() with the "tls13 " prefix and a SHA-256
+  // sized output.
+  static PK11SymKey *DeriveSecret(PK11SymKey *prk, const char *label) {
+    uint8_t emptyHash[32];
+    if (PK11_HashBuf(SEC_OID_SHA256, emptyHash, (const unsigned char *)"",
+                     0) != SECSuccess) {
+      return nullptr;
+    }
+    std::string full = std::string("tls13 ") + label;
+    std::vector<uint8_t> info;
+    info.push_back(0);
+    info.push_back(sizeof(emptyHash));
+    info.push_back(full.size());
+    info.insert(info.end(), full.begin(), full.end());
+    info.push_back(sizeof(emptyHash));
+    info.insert(info.end(), emptyHash, emptyHash + sizeof(emptyHash));
+
+    CK_HKDF_PARAMS params = {};
+    params.bExtract = CK_FALSE;
+    params.bExpand = CK_TRUE;
+    params.prfHashMechanism = CKM_SHA256;
+    params.pInfo = info.data();
+    params.ulInfoLen = info.size();
+    SECItem p = {siBuffer, (unsigned char *)&params, sizeof(params)};
+    return PK11_Derive(prk, CKM_HKDF_DERIVE, &p, CKM_HKDF_DERIVE, CKA_DERIVE,
+                       sizeof(emptyHash));
+  }
+
+  // An ECDH shared secret on |curve|, as tls13_HandleKeyShare() derives it.
+  static void EcdhSecret(PK11SlotInfo *slot, SECOidTag curve,
+                         ScopedPK11SymKey &secret) {
+    SECOidData *oid = SECOID_FindOIDByTag(curve);
+    ASSERT_TRUE(oid);
+    std::vector<uint8_t> buf(2 + oid->oid.len);
+    buf[0] = SEC_ASN1_OBJECT_ID;
+    buf[1] = oid->oid.len;
+    memcpy(buf.data() + 2, oid->oid.data, oid->oid.len);
+    SECItem ecParams = {siBuffer, buf.data(), (unsigned)buf.size()};
+
+    SECKEYPublicKey *pubRaw = nullptr;
+    ScopedSECKEYPrivateKey priv1(PK11_GenerateKeyPair(
+        slot, CKM_EC_KEY_PAIR_GEN, &ecParams, &pubRaw, PR_FALSE, PR_TRUE,
+        nullptr));
+    ScopedSECKEYPublicKey pub1(pubRaw);
+    ASSERT_TRUE(priv1) << PORT_ErrorToName(PORT_GetError());
+    pubRaw = nullptr;
+    ScopedSECKEYPrivateKey priv2(PK11_GenerateKeyPair(
+        slot, CKM_EC_KEY_PAIR_GEN, &ecParams, &pubRaw, PR_FALSE, PR_TRUE,
+        nullptr));
+    ScopedSECKEYPublicKey pub2(pubRaw);
+    ASSERT_TRUE(priv2) << PORT_ErrorToName(PORT_GetError());
+
+    secret.reset(PK11_PubDeriveWithKDF(
+        priv1.get(), pub2.get(), PR_FALSE, nullptr, nullptr, CKM_ECDH1_DERIVE,
+        CKM_HKDF_DERIVE, CKA_DERIVE, 0, CKD_NULL, nullptr, nullptr));
+    ASSERT_TRUE(secret) << PORT_ErrorToName(PORT_GetError());
+  }
+};
+
+// sftk_HKDF() "case one": HKDF-Extract of a key agreement output with an
+// HKDF-Expand salt (the TLS 1.3 handshake secret). An approved salt key must
+// not be able to approve the extract of a non-approved key agreement output
+// (standalone X25519).
+TEST_F(SoftokenFipsHkdfTest, ExtractNonApprovedKeaWithApprovedSalt) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  // Early secret and its "derived" salt. These are not approved.
+  static const uint8_t zeros[32] = {0};
+  SECItem zeroItem = {siBuffer, const_cast<uint8_t *>(zeros), sizeof(zeros)};
+  ScopedPK11SymKey zeroKey(PK11_ImportDataKey(slot.get(), CKM_HKDF_DERIVE,
+                                              PK11_OriginUnwrap, CKA_DERIVE,
+                                              &zeroItem, nullptr));
+  ASSERT_TRUE(zeroKey);
+  ScopedPK11SymKey early(Extract(nullptr, zeroKey.get()));
+  ASSERT_TRUE(early);
+  ScopedPK11SymKey derived0(DeriveSecret(early.get(), "derived"));
+  ASSERT_TRUE(derived0);
+
+  // A P-256 handshake secret is approved, and so is the "derived" salt
+  // expanded from it. That gives an approved HKDF-Expand salt key.
+  ScopedPK11SymKey p256;
+  ASSERT_NO_FATAL_FAILURE(
+      EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256));
+  ASSERT_TRUE(Fips(p256.get()));
+  ScopedPK11SymKey hs(Extract(derived0.get(), p256.get()));
+  ASSERT_TRUE(hs);
+  ASSERT_TRUE(Fips(hs.get()));
+  ScopedPK11SymKey approvedSalt(DeriveSecret(hs.get(), "derived"));
+  ASSERT_TRUE(approvedSalt);
+  ASSERT_TRUE(Fips(approvedSalt.get()));
+
+  // Standalone X25519 key agreement is not approved.
+  ScopedPK11SymKey x25519;
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_CURVE25519, x25519));
+  ASSERT_FALSE(Fips(x25519.get()));
+
+  // The approved salt must not rescue the non-approved X25519 secret.
+  ScopedPK11SymKey bad(Extract(approvedSalt.get(), x25519.get()));
+  ASSERT_TRUE(bad);
+  EXPECT_FALSE(Fips(bad.get()));
+
+  // Control: the same salt with an approved P-256 secret stays approved.
+  ScopedPK11SymKey p256b;
+  ASSERT_NO_FATAL_FAILURE(
+      EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256b));
+  ScopedPK11SymKey good(Extract(approvedSalt.get(), p256b.get()));
+  ASSERT_TRUE(good);
+  EXPECT_TRUE(Fips(good.get()));
+}
+
 INSTANTIATE_TEST_SUITE_P(FipsPasswordCases, SoftokenFipsPasswordTest,
                          ::testing::ValuesIn(kFipsPasswordCases));
 
