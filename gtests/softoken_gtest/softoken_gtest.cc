@@ -1185,6 +1185,7 @@ enum class Tls13Group {
   kX25519,            // ECDHE X25519 alone
   kSecp256r1Mlkem768, // hybrid, ECDH secret first
   kMlkem768X25519,    // hybrid, ML-KEM secret first
+  kX25519FirstMlkem,  // negative: non-approved X25519 secret first
 };
 
 struct Tls13FipsCase {
@@ -1275,9 +1276,11 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
 
   bool hasEc = true;
   bool hasKem = tc.group == Tls13Group::kSecp256r1Mlkem768 ||
-                tc.group == Tls13Group::kMlkem768X25519;
+                tc.group == Tls13Group::kMlkem768X25519 ||
+                tc.group == Tls13Group::kX25519FirstMlkem;
   SECOidTag curve = (tc.group == Tls13Group::kX25519 ||
-                     tc.group == Tls13Group::kMlkem768X25519)
+                     tc.group == Tls13Group::kMlkem768X25519 ||
+                     tc.group == Tls13Group::kX25519FirstMlkem)
                         ? SEC_OID_CURVE25519
                         : SEC_OID_SECG_EC_SECP256R1;
 
@@ -1355,6 +1358,7 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
                                       CKA_DERIVE));
       break;
     case Tls13Group::kSecp256r1Mlkem768:
+    case Tls13Group::kX25519FirstMlkem:
       shared.reset(PK11_ConcatSymKeys(dhe.get(), kem.get(), CKM_HKDF_DERIVE,
                                       CKA_DERIVE));
       break;
@@ -1418,14 +1422,16 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
   EXPECT_EQ(tc.expectFips, appCtxFips);
 }
 
-// P-256 is approved; X25519 alone is not. The hybrids are not approved
-// either: CKM_CONCATENATE_BASE_AND_KEY is not in the FIPS algorithm table, so
-// the combined (EC)DH || ML-KEM shared secret is never approved.
+// P-256 is approved; X25519 alone is not. Both hybrids are approved because
+// the leading component of the concatenated shared secret (P-256 ECDH, or
+// ML-KEM) is an approved key-establishment output.
 static const Tls13FipsCase kTls13FipsCases[] = {
     {Tls13Group::kSecp256r1, "secp256r1", PR_TRUE},
     {Tls13Group::kX25519, "x25519", PR_FALSE},
-    {Tls13Group::kSecp256r1Mlkem768, "secp256r1mlkem768", PR_FALSE},
-    {Tls13Group::kMlkem768X25519, "mlkem768x25519", PR_FALSE},
+    {Tls13Group::kSecp256r1Mlkem768, "secp256r1mlkem768", PR_TRUE},
+    {Tls13Group::kMlkem768X25519, "mlkem768x25519", PR_TRUE},
+    // Not a TLS group: the approved secret must be the leading component.
+    {Tls13Group::kX25519FirstMlkem, "x25519_then_mlkem768", PR_FALSE},
 };
 
 INSTANTIATE_TEST_SUITE_P(Tls13Groups, SoftokenFipsTls13Test,
