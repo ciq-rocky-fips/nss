@@ -253,6 +253,8 @@ static const oidValDef curveOptList[] = {
        NSS_USE_ALG_IN_SSL_KX },
     { CIPHER_NAME("SECP384R1MLKEM1024"), SEC_OID_SECP384R1MLKEM1024,
        NSS_USE_ALG_IN_SSL_KX },
+    { CIPHER_NAME("MLKEM1024"), SEC_OID_ML_KEM_1024,
+       NSS_USE_ALG_IN_SSL_KX },
     /* aliases for old names */
     { CIPHER_NAME("MLKEM768X25519"), SEC_OID_MLKEM768X25519,
        NSS_USE_ALG_IN_SSL_KX },

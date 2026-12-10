@@ -1915,6 +1915,8 @@ const static SECOidData oids[SEC_OID_TOTAL] = {
        CKM_ML_DSA, INVALID_CERT_EXTENSION),
     OD(nistMLDSASignatureParm87, SEC_OID_PRIVATE_5, "ML-DSA-87",
        CKM_ML_DSA, INVALID_CERT_EXTENSION), 
+    ODE(SEC_OID_PRIVATE_6,
+        "ML-KEM-1024 key exchange", CKM_INVALID_MECHANISM, INVALID_CERT_EXTENSION),
 };
 
 /* PRIVATE EXTENDED SECOID Table
@@ -2272,6 +2274,12 @@ SECOID_Init(void)
      * S/MIME policies after this, then S/MIME will enable the traditional
      * algs when it initializes */
     (void)NSS_SetAlgorithmPolicyAll(0, NSS_USE_ALG_IN_SMIME);
+
+    /* ML-KEM-1024 is off by default in TLS key exchange; it must be enabled
+     * via the "MLKEM1024" policy name (or NSS_SetAlgorithmPolicy() on
+     * SEC_OID_PRIVATE_6, SEC_OID_ML_KEM_1024 in secmodti.h) before it is
+     * offered in the supported_groups extension. */
+    (void)NSS_SetAlgorithmPolicy(SEC_OID_PRIVATE_6, 0, NSS_USE_ALG_IN_SSL_KX);
 
     return (SECSuccess);
 }
