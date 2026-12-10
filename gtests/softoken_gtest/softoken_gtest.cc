@@ -1176,6 +1176,48 @@ TEST_F(SoftokenFipsHkdfTest, ExtractNonApprovedKeaWithApprovedSalt) {
   EXPECT_TRUE(Fips(good.get()));
 }
 
+// CKM_CONCATENATE_BASE_AND_KEY of two key agreement outputs (a hybrid shared
+// secret Z || T) is approved only at its full length. A truncated result
+// (CKA_VALUE_LEN shorter than Z || T) is not approved.
+TEST_F(SoftokenFipsHkdfTest, ConcatenateKeaTruncatedNotApproved) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  ScopedPK11SymKey z, t;
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, z));
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, t));
+  ASSERT_TRUE(Fips(z.get()));
+  ASSERT_TRUE(Fips(t.get()));
+  unsigned int fullLen = PK11_GetKeyLength(z.get()) + PK11_GetKeyLength(t.get());
+  ASSERT_EQ(64U, fullLen);
+
+  CK_OBJECT_HANDLE tHandle = PK11_GetSymKeyHandle(t.get());
+  SECItem param = {siBuffer, (unsigned char *)&tHandle, sizeof(tHandle)};
+  auto concat = [&](unsigned int keySize) {
+    return ScopedPK11SymKey(PK11_Derive(z.get(), CKM_CONCATENATE_BASE_AND_KEY,
+                                        &param, CKM_HKDF_DERIVE, CKA_DERIVE,
+                                        keySize));
+  };
+
+  // Full length, implicit (as PK11_ConcatSymKeys() and libssl do it) and
+  // explicit: approved.
+  ScopedPK11SymKey implicitFull(concat(0));
+  ASSERT_TRUE(implicitFull);
+  EXPECT_TRUE(Fips(implicitFull.get()));
+  ScopedPK11SymKey explicitFull(concat(fullLen));
+  ASSERT_TRUE(explicitFull);
+  EXPECT_TRUE(Fips(explicitFull.get()));
+
+  // Truncated into T, and down to Z alone: not approved.
+  ScopedPK11SymKey partialT(concat(48));
+  ASSERT_TRUE(partialT);
+  EXPECT_EQ(48U, PK11_GetKeyLength(partialT.get()));
+  EXPECT_FALSE(Fips(partialT.get()));
+  ScopedPK11SymKey zOnly(concat(32));
+  ASSERT_TRUE(zOnly);
+  EXPECT_FALSE(Fips(zOnly.get()));
+}
+
 INSTANTIATE_TEST_SUITE_P(FipsPasswordCases, SoftokenFipsPasswordTest,
                          ::testing::ValuesIn(kFipsPasswordCases));
 
