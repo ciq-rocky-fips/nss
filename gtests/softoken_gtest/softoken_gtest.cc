@@ -849,6 +849,80 @@ TEST_P(SoftokenDhValidate, DhVectors) {
 INSTANTIATE_TEST_SUITE_P(DhValidateCases, SoftokenDhValidate,
                          ::testing::ValuesIn(DH_TEST_VECTORS));
 
+// PK11_ObjectGetFIPSStatus() returns the FIPS indicator state of the PKCS#11
+// object backing an NSS object.
+
+// An unknown PK11ObjectType has no backing PKCS#11 handle, so the status is
+// PR_FALSE and SEC_ERROR_UNKNOWN_OBJECT_TYPE is set. This path does not depend
+// on FIPS mode.
+TEST_F(SoftokenTest, ObjectGetFIPSStatusUnknownType) {
+  char dummy = 0;
+  PORT_SetError(0);
+  EXPECT_EQ(PR_FALSE, PK11_ObjectGetFIPSStatus((PK11ObjectType)7, &dummy));
+  EXPECT_EQ(SEC_ERROR_UNKNOWN_OBJECT_TYPE, PORT_GetError());
+}
+
+// In the non-FIPS internal token every object is flagged non-approved
+// (sftk_operationIsFIPS() short-circuits to PR_FALSE when the slot is not a
+// FIPS slot), so even a key generated with an otherwise-approved mechanism
+// reports a PR_FALSE status here.
+TEST_F(SoftokenTest, ObjectGetFIPSStatusNonFips) {
+  ASSERT_FALSE(PK11_IsFIPS());
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  ScopedPK11SymKey key(
+      PK11_KeyGen(slot.get(), CKM_AES_KEY_GEN, nullptr, 32, nullptr));
+  ASSERT_TRUE(key);
+
+  EXPECT_EQ(PR_FALSE, PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, key.get()));
+}
+
+// Negative companion to SoftokenFipsObjectTest.MlKemEncapsulateDecapsulateIsFips
+// below. In the non-FIPS internal token sftk_operationIsFIPS() short-circuits
+// to PR_FALSE (lib/softoken/pkcs11u.c, the slot check) before the algorithm
+// table is consulted, so a successful ML-KEM encapsulate/decapsulate reports a
+// non-approved status here, even though the identical operation is approved
+// in FIPS mode. This confirms the KEM indicator tracks the slot rather than
+// being hardcoded.
+TEST_F(SoftokenTest, ObjectGetFIPSStatusMlKemNonFips) {
+  ASSERT_FALSE(PK11_IsFIPS());
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  CK_ML_KEM_PARAMETER_SET_TYPE paramSet = CKP_ML_KEM_768;
+  SECKEYPublicKey *pubRaw = nullptr;
+  ScopedSECKEYPrivateKey priv(
+      PK11_GenerateKeyPair(slot.get(), CKM_ML_KEM_KEY_PAIR_GEN, &paramSet,
+                           &pubRaw, PR_FALSE, PR_FALSE, nullptr));
+  ScopedSECKEYPublicKey pub(pubRaw);
+  ASSERT_TRUE(priv) << "keygen failed: " << PORT_ErrorToName(PORT_GetError());
+  ASSERT_TRUE(pub);
+
+  PK11SymKey *encSecretRaw = nullptr;
+  SECItem *ciphertextRaw = nullptr;
+  ASSERT_EQ(SECSuccess,
+            PK11_Encapsulate(pub.get(), CKM_HKDF_DERIVE, PK11_ATTR_SESSION,
+                             CKF_DERIVE, &encSecretRaw, &ciphertextRaw));
+  ScopedPK11SymKey encSecret(encSecretRaw);
+  ScopedSECItem ciphertext(ciphertextRaw);
+  ASSERT_TRUE(encSecret);
+  ASSERT_TRUE(ciphertext);
+
+  EXPECT_EQ(PR_FALSE,
+            PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, encSecret.get()));
+
+  PK11SymKey *decSecretRaw = nullptr;
+  ASSERT_EQ(SECSuccess,
+            PK11_Decapsulate(priv.get(), ciphertext.get(), CKM_HKDF_DERIVE,
+                             PK11_ATTR_SESSION, CKF_DERIVE, &decSecretRaw));
+  ScopedPK11SymKey decSecret(decSecretRaw);
+  ASSERT_TRUE(decSecret);
+
+  EXPECT_EQ(PR_FALSE,
+            PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, decSecret.get()));
+}
+
 #ifndef NSS_FIPS_DISABLED
 
 class SoftokenFipsTest : public SoftokenTest {
@@ -1226,6 +1300,112 @@ INSTANTIATE_TEST_SUITE_P(BadFipsPasswordCases, SoftokenFipsBadPasswordTest,
 
 INSTANTIATE_TEST_SUITE_P(FipsDhCases, SoftokenFipsDhValidate,
                          ::testing::ValuesIn(DH_TEST_VECTORS));
+
+// In FIPS mode the internal token is a FIPS slot, so PK11_ObjectGetFIPSStatus()
+// reflects the per-object indicator computed at key generation: approved for a
+// key generated with an approved mechanism and key size, non-approved
+// otherwise. Contrasting the two proves the status tracks the object rather
+// than returning a constant.
+class SoftokenFipsObjectTest : public SoftokenFipsTest {
+ protected:
+  SoftokenFipsObjectTest() : SoftokenFipsTest("SoftokenFipsObjectTest.d-") {}
+
+  virtual void SetUp() {
+    SoftokenFipsTest::SetUp();
+
+    // FIPS crypto operations (including key generation) require an
+    // authenticated session. Authentication is token state and persists for
+    // the test; the slot handle is released here so no reference is held
+    // across TearDown's NSS_Shutdown().
+    ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+    ASSERT_TRUE(slot);
+    ASSERT_EQ(SECSuccess, PK11_InitPin(slot.get(), nullptr, ""));
+    ASSERT_EQ(SECSuccess, PK11_Authenticate(slot.get(), PR_FALSE, nullptr));
+  }
+};
+
+TEST_F(SoftokenFipsObjectTest, ApprovedKeyIsFips) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  // AES-256 key generation is FIPS approved.
+  ScopedPK11SymKey key(
+      PK11_KeyGen(slot.get(), CKM_AES_KEY_GEN, nullptr, 32, nullptr));
+  ASSERT_TRUE(key);
+
+  EXPECT_EQ(PR_TRUE, PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, key.get()));
+}
+
+TEST_F(SoftokenFipsObjectTest, NonApprovedKeyIsNotFips) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  // A 64-bit generic-secret key is below the FIPS minimum key size (112 bits).
+  // It is still generated, but flagged as non-approved.
+  ScopedPK11SymKey key(
+      PK11_KeyGen(slot.get(), CKM_GENERIC_SECRET_KEY_GEN, nullptr, 8, nullptr));
+  ASSERT_TRUE(key);
+
+  EXPECT_EQ(PR_FALSE, PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, key.get()));
+}
+
+// ML-KEM encapsulate/decapsulate are FIPS approved. The shared secret produced
+// by each operation must therefore carry an approved FIPS indicator. The
+// indicator for these operations is computed from the FIPS algorithm table
+// (consulted via sftk_operationIsFIPS() with CKA_ENCAPSULATE / CKA_DECAPSULATE)
+// and from the KEM key actually used.
+TEST_F(SoftokenFipsObjectTest, MlKemEncapsulateDecapsulateIsFips) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  // ML-KEM-768 key pair generation is FIPS approved with the standard
+  // CKM_ML_KEM_KEY_PAIR_GEN mechanism.
+  //
+  // The private key must be generated sensitive (the final PR_TRUE): in FIPS
+  // mode FC_GenerateKeyPair() rejects a private-key template that asks for
+  // CKA_SENSITIVE=FALSE.
+  CK_ML_KEM_PARAMETER_SET_TYPE paramSet = CKP_ML_KEM_768;
+  SECKEYPublicKey *pubRaw = nullptr;
+  ScopedSECKEYPrivateKey priv(
+      PK11_GenerateKeyPair(slot.get(), CKM_ML_KEM_KEY_PAIR_GEN, &paramSet,
+                           &pubRaw, PR_FALSE, PR_TRUE, nullptr));
+  ScopedSECKEYPublicKey pub(pubRaw);
+  ASSERT_TRUE(priv) << "keygen failed: " << PORT_ErrorToName(PORT_GetError());
+  ASSERT_TRUE(pub);
+
+  // Precondition: the generated key pair itself is FIPS approved. If this
+  // fails, the problem is in key-pair-generation indication rather than in the
+  // encapsulate/decapsulate indicator under test.
+  ASSERT_EQ(PR_TRUE, PK11_ObjectGetFIPSStatus(PK11_TypePrivKey, priv.get()));
+  ASSERT_EQ(PR_TRUE, PK11_ObjectGetFIPSStatus(PK11_TypePubKey, pub.get()));
+
+  // Encapsulate: the shared secret must be FIPS approved. The target mechanism
+  // (CKM_HKDF_DERIVE) is only the type stamped on the output key and does not
+  // affect the indicator.
+  PK11SymKey *encSecretRaw = nullptr;
+  SECItem *ciphertextRaw = nullptr;
+  ASSERT_EQ(SECSuccess,
+            PK11_Encapsulate(pub.get(), CKM_HKDF_DERIVE, PK11_ATTR_SESSION,
+                             CKF_DERIVE, &encSecretRaw, &ciphertextRaw));
+  ScopedPK11SymKey encSecret(encSecretRaw);
+  ScopedSECItem ciphertext(ciphertextRaw);
+  ASSERT_TRUE(encSecret);
+  ASSERT_TRUE(ciphertext);
+
+  EXPECT_EQ(PR_TRUE,
+            PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, encSecret.get()));
+
+  // Decapsulate: the recovered shared secret must also be FIPS approved.
+  PK11SymKey *decSecretRaw = nullptr;
+  ASSERT_EQ(SECSuccess,
+            PK11_Decapsulate(priv.get(), ciphertext.get(), CKM_HKDF_DERIVE,
+                             PK11_ATTR_SESSION, CKF_DERIVE, &decSecretRaw));
+  ScopedPK11SymKey decSecret(decSecretRaw);
+  ASSERT_TRUE(decSecret);
+
+  EXPECT_EQ(PR_TRUE,
+            PK11_ObjectGetFIPSStatus(PK11_TypeSymKey, decSecret.get()));
+}
 #endif
 
 }  // namespace nss_test
