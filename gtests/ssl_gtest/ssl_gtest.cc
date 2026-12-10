@@ -2,6 +2,7 @@
 #include "nss.h"
 #include "prenv.h"
 #include "ssl.h"
+#include "secmodti.h" /* for SEC_OID_ML_KEM_1024 */
 
 #include <cstdlib>
 
@@ -41,6 +42,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (NSS_SetAlgorithmPolicy(SEC_OID_XYBER768D00, NSS_USE_ALG_IN_SSL_KX, 0) !=
+      SECSuccess) {
+    return 1;
+  }
+  // ML-KEM-1024 is disabled by default; enable it for the gtests.
+  if (NSS_SetAlgorithmPolicy(SEC_OID_ML_KEM_1024, NSS_USE_ALG_IN_SSL_KX, 0) !=
       SECSuccess) {
     return 1;
   }

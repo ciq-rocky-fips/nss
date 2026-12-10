@@ -1186,6 +1186,7 @@ enum class Tls13Group {
   kSecp256r1Mlkem768, // hybrid, ECDH secret first
   kMlkem768X25519,    // hybrid, ML-KEM secret first
   kX25519FirstMlkem,  // negative: non-approved X25519 secret first
+  kMlkem1024,         // standalone ML-KEM-1024, no (EC)DH component
 };
 
 struct Tls13FipsCase {
@@ -1274,10 +1275,11 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
   ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
   ASSERT_TRUE(slot);
 
-  bool hasEc = true;
+  bool hasEc = tc.group != Tls13Group::kMlkem1024;
   bool hasKem = tc.group == Tls13Group::kSecp256r1Mlkem768 ||
                 tc.group == Tls13Group::kMlkem768X25519 ||
-                tc.group == Tls13Group::kX25519FirstMlkem;
+                tc.group == Tls13Group::kX25519FirstMlkem ||
+                tc.group == Tls13Group::kMlkem1024;
   SECOidTag curve = (tc.group == Tls13Group::kX25519 ||
                      tc.group == Tls13Group::kMlkem768X25519 ||
                      tc.group == Tls13Group::kX25519FirstMlkem)
@@ -1329,7 +1331,8 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
   // ML-KEM component, as tls13_HandleKEMKey() (server, encapsulate) does it.
   ScopedPK11SymKey kem;
   if (hasKem) {
-    CK_ML_KEM_PARAMETER_SET_TYPE paramSet = CKP_ML_KEM_768;
+    CK_ML_KEM_PARAMETER_SET_TYPE paramSet =
+        tc.group == Tls13Group::kMlkem1024 ? CKP_ML_KEM_1024 : CKP_ML_KEM_768;
     SECKEYPublicKey *pubRaw = nullptr;
     ScopedSECKEYPrivateKey priv(
         PK11_GenerateKeyPair(slot.get(), CKM_ML_KEM_KEY_PAIR_GEN, &paramSet,
@@ -1352,6 +1355,9 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
     case Tls13Group::kSecp256r1:
     case Tls13Group::kX25519:
       shared.reset(PK11_ReferenceSymKey(dhe.get()));
+      break;
+    case Tls13Group::kMlkem1024:
+      shared.reset(PK11_ReferenceSymKey(kem.get()));
       break;
     case Tls13Group::kMlkem768X25519:
       shared.reset(PK11_ConcatSymKeys(kem.get(), dhe.get(), CKM_HKDF_DERIVE,
@@ -1432,6 +1438,8 @@ static const Tls13FipsCase kTls13FipsCases[] = {
     {Tls13Group::kMlkem768X25519, "mlkem768x25519", PR_TRUE},
     // Not a TLS group: the approved secret must be the leading component.
     {Tls13Group::kX25519FirstMlkem, "x25519_then_mlkem768", PR_FALSE},
+    // Standalone ML-KEM: the approved KEM secret is used directly.
+    {Tls13Group::kMlkem1024, "mlkem1024", PR_TRUE},
 };
 
 INSTANTIATE_TEST_SUITE_P(Tls13Groups, SoftokenFipsTls13Test,
