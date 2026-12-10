@@ -1917,6 +1917,8 @@ const static SECOidData oids[SEC_OID_TOTAL] = {
        CKM_ML_DSA, INVALID_CERT_EXTENSION), 
     ODE(SEC_OID_PRIVATE_6,
         "ML-KEM-1024 key exchange", CKM_INVALID_MECHANISM, INVALID_CERT_EXTENSION),
+    ODE(SEC_OID_PRIVATE_7,
+        "ML-KEM-768 key exchange", CKM_INVALID_MECHANISM, INVALID_CERT_EXTENSION),
 };
 
 /* PRIVATE EXTENDED SECOID Table
@@ -2280,6 +2282,9 @@ SECOID_Init(void)
      * SEC_OID_PRIVATE_6, SEC_OID_ML_KEM_1024 in secmodti.h) before it is
      * offered in the supported_groups extension. */
     (void)NSS_SetAlgorithmPolicy(SEC_OID_PRIVATE_6, 0, NSS_USE_ALG_IN_SSL_KX);
+    /* Likewise ML-KEM-768: the "MLKEM768" policy name, SEC_OID_PRIVATE_7
+     * (SEC_OID_ML_KEM_768 in secmodti.h). */
+    (void)NSS_SetAlgorithmPolicy(SEC_OID_PRIVATE_7, 0, NSS_USE_ALG_IN_SSL_KX);
 
     return (SECSuccess);
 }

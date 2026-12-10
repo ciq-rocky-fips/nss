@@ -317,7 +317,7 @@ PrintParameterUsage()
 #ifndef NSS_DISABLE_KYBER
                     "xyber768d00,  "
 #endif
-                    "x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024, mlkem1024\n",
+                    "x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024, mlkem768, mlkem1024\n",
             "-I", "", "", "");
     fprintf(stderr, "%-20s Comma separated list of signature schemes in preference order.\n"
                     "%-20s The following values are valid:\n"
