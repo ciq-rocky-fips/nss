@@ -134,9 +134,9 @@ typedef enum { SSLAppOpRead = 0,
 #ifndef NSS_DISABLE_KYBER
 /* this define is checked against the namedGroup table
  * and compile time asserts kick in if it doesn't match */
-#define SSL_NAMED_GROUP_COUNT 36
+#define SSL_NAMED_GROUP_COUNT 37
 #else
-#define SSL_NAMED_GROUP_COUNT 35
+#define SSL_NAMED_GROUP_COUNT 36
 #endif
 
 /* The maximum DH and RSA bit-length supported. */

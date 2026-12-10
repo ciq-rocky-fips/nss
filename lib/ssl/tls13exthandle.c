@@ -91,6 +91,7 @@ tls13_SizeOfKeyShareEntry(const sslEphemeralKeyPair *keyPair)
                 keyPair->group->name == ssl_grp_kem_mlkem768x25519 ||
                 keyPair->group->name == ssl_grp_kem_secp256r1mlkem768 ||
                 keyPair->group->name == ssl_grp_kem_secp384r1mlkem1024 ||
+                keyPair->group->name == ssl_grp_kem_mlkem768 ||
                 keyPair->group->name == ssl_grp_kem_mlkem1024);
         size += keyPair->kemKeys->pubKey->u.kyber.publicValue.len;
     }
@@ -103,6 +104,7 @@ tls13_SizeOfKeyShareEntry(const sslEphemeralKeyPair *keyPair)
                 keyPair->group->name == ssl_grp_kem_mlkem768x25519 ||
                 keyPair->group->name == ssl_grp_kem_secp256r1mlkem768 ||
                 keyPair->group->name == ssl_grp_kem_secp384r1mlkem1024 ||
+                keyPair->group->name == ssl_grp_kem_mlkem768 ||
                 keyPair->group->name == ssl_grp_kem_mlkem1024);
         size += keyPair->kemCt->len;
     }
@@ -171,7 +173,8 @@ tls13_WriteMLKEMFirstKeyExchangeInfo(sslBuffer *buf, sslEphemeralKeyPair *keyPai
 static SECStatus
 tls13_WriteKEMKeyShare(sslBuffer *buf, sslEphemeralKeyPair *keyPair)
 {
-    PORT_Assert(keyPair->group->name == ssl_grp_kem_mlkem1024);
+    PORT_Assert(keyPair->group->name == ssl_grp_kem_mlkem768 ||
+                keyPair->group->name == ssl_grp_kem_mlkem1024);
     PORT_Assert(!keyPair->keys);
 
     /* Standalone KEM: write only the ML-KEM encapsulation key (client) or the
@@ -240,6 +243,7 @@ tls13_EncodeKeyShareEntry(sslBuffer *buf, sslEphemeralKeyPair *keyPair)
         case ssl_grp_kem_mlkem768x25519:
             rv = tls13_WriteMLKEMFirstKeyExchangeInfo(buf, keyPair);
             break;
+        case ssl_grp_kem_mlkem768:
         case ssl_grp_kem_mlkem1024:
             rv = tls13_WriteKEMKeyShare(buf, keyPair);
             break;
