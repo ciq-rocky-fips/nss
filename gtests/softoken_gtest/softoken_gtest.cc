@@ -1681,6 +1681,43 @@ static const Tls13FipsCase kTls13FipsCases[] = {
 
 INSTANTIATE_TEST_SUITE_P(Tls13Groups, SoftokenFipsTls13Test,
                          ::testing::ValuesIn(kTls13FipsCases));
+
+// Ed25519 (CKM_EDDSA) is not in the FIPS algorithm table, so key generation
+// and signing are non-approved. ECDSA P-256 is the approved control that
+// shows the same harness can report PR_TRUE.
+class SoftokenFipsSignTest : public SoftokenFipsObjectTest {
+ protected:
+  void SignAndCheck(CK_MECHANISM_TYPE kpg, SECOidTag curve,
+                    CK_MECHANISM_TYPE signMech, PRBool expect) {
+    ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+    ASSERT_TRUE(slot);
+    ScopedSECKEYPrivateKey priv;
+    ScopedSECKEYPublicKey pub;
+    GenEcKeyPair(slot.get(), curve, priv, pub, kpg);
+    ASSERT_TRUE(priv);
+    EXPECT_EQ(expect, PK11_ObjectGetFIPSStatus(PK11_TypePrivKey, priv.get()));
+
+    uint8_t data[32] = {1, 2, 3};
+    SECItem dataItem = {siBuffer, data, sizeof(data)};
+    uint8_t sigBuf[256];
+    SECItem sig = {siBuffer, sigBuf,
+                   (unsigned)PK11_SignatureLen(priv.get())};
+    ASSERT_EQ(SECSuccess, PK11_SignWithMechanism(priv.get(), signMech, nullptr,
+                                                 &sig, &dataItem))
+        << PORT_ErrorToName(PORT_GetError());
+    EXPECT_EQ(expect, PK11_SlotGetLastFIPSStatus(slot.get()));
+  }
+};
+
+TEST_F(SoftokenFipsSignTest, Ed25519StandaloneNotFips) {
+  SignAndCheck(CKM_EC_EDWARDS_KEY_PAIR_GEN, SEC_OID_ED25519_PUBLIC_KEY,
+               CKM_EDDSA, PR_FALSE);
+}
+
+TEST_F(SoftokenFipsSignTest, EcdsaP256IsFips) {
+  SignAndCheck(CKM_EC_KEY_PAIR_GEN, SEC_OID_SECG_EC_SECP256R1,
+               CKM_ECDSA_SHA256, PR_TRUE);
+}
 #endif
 
 }  // namespace nss_test
