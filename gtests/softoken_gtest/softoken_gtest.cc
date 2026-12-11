@@ -1100,6 +1100,20 @@ TEST_P(SoftokenFipsDhValidate, DhVectors) {
   }
 }
 
+// The hybrid KEM shared secret, as tls13_CombineHybridSecrets() derives it:
+// the module combines the ML-KEM secret |kem| and the classical secret
+// |classical| in the order the pre-defined |scheme| defines.
+static PK11SymKey *HybridCombine(PK11SymKey *kem, PK11SymKey *classical,
+                                 CK_NSS_HYBRID_KEM_SCHEME scheme,
+                                 int keySize = 0) {
+  CK_NSS_HYBRID_KEM_COMBINE_PARAMS params = {};
+  params.scheme = scheme;
+  params.hClassicalSecret = PK11_GetSymKeyHandle(classical);
+  SECItem p = {siBuffer, (unsigned char *)&params, sizeof(params)};
+  return PK11_Derive(kem, CKM_NSS_HYBRID_KEM_COMBINE, &p, CKM_HKDF_DERIVE,
+                     CKA_DERIVE, keySize);
+}
+
 // FIPS indicator for HKDF-Extract in the TLS 1.3 key schedule, driven through
 // PKCS #11 the way libssl does it (tls13hkdf.c).
 class SoftokenFipsHkdfTest : public SoftokenFipsTest {
@@ -1168,8 +1182,9 @@ class SoftokenFipsHkdfTest : public SoftokenFipsTest {
   }
 
   // An ECDH shared secret on |curve|, as tls13_HandleKeyShare() derives it.
+  // A non-zero |keySize| truncates or pads the secret to that length.
   static void EcdhSecret(PK11SlotInfo *slot, SECOidTag curve,
-                         ScopedPK11SymKey &secret) {
+                         ScopedPK11SymKey &secret, int keySize = 0) {
     SECOidData *oid = SECOID_FindOIDByTag(curve);
     ASSERT_TRUE(oid);
     std::vector<uint8_t> buf(2 + oid->oid.len);
@@ -1193,8 +1208,55 @@ class SoftokenFipsHkdfTest : public SoftokenFipsTest {
 
     secret.reset(PK11_PubDeriveWithKDF(
         priv1.get(), pub2.get(), PR_FALSE, nullptr, nullptr, CKM_ECDH1_DERIVE,
-        CKM_HKDF_DERIVE, CKA_DERIVE, 0, CKD_NULL, nullptr, nullptr));
+        CKM_HKDF_DERIVE, CKA_DERIVE, keySize, CKD_NULL, nullptr, nullptr));
     ASSERT_TRUE(secret) << PORT_ErrorToName(PORT_GetError());
+  }
+
+  // An ML-KEM shared secret, as tls13_HandleKEMKey() (server, encapsulate)
+  // derives it.
+  static void MlKemSecret(PK11SlotInfo *slot,
+                          CK_ML_KEM_PARAMETER_SET_TYPE paramSet,
+                          ScopedPK11SymKey &secret) {
+    SECKEYPublicKey *pubRaw = nullptr;
+    ScopedSECKEYPrivateKey priv(
+        PK11_GenerateKeyPair(slot, CKM_ML_KEM_KEY_PAIR_GEN, &paramSet, &pubRaw,
+                             PR_FALSE, PR_TRUE, nullptr));
+    ScopedSECKEYPublicKey pub(pubRaw);
+    ASSERT_TRUE(priv) << PORT_ErrorToName(PORT_GetError());
+    PK11SymKey *kemRaw = nullptr;
+    SECItem *ctRaw = nullptr;
+    ASSERT_EQ(SECSuccess,
+              PK11_Encapsulate(pub.get(), CKM_HKDF_DERIVE, PK11_ATTR_SESSION,
+                               CKF_DERIVE, &kemRaw, &ctRaw))
+        << PORT_ErrorToName(PORT_GetError());
+    secret.reset(kemRaw);
+    ScopedSECItem ct(ctRaw);
+  }
+
+  // A fingerprint of a (sensitive) secret, to compare two secrets' values:
+  // HKDF (NULL salt) into an AES key, which encrypts a zero block.
+  static std::vector<uint8_t> Fingerprint(PK11SymKey *secret) {
+    CK_HKDF_PARAMS params = {};
+    params.bExtract = CK_TRUE;
+    params.bExpand = CK_TRUE;
+    params.prfHashMechanism = CKM_SHA256;
+    params.ulSaltType = CKF_HKDF_SALT_NULL;
+    params.hSaltKey = CK_INVALID_HANDLE;
+    SECItem p = {siBuffer, (unsigned char *)&params, sizeof(params)};
+    ScopedPK11SymKey aes(PK11_Derive(secret, CKM_HKDF_DERIVE, &p, CKM_AES_ECB,
+                                     CKA_ENCRYPT, 16));
+    if (!aes) {
+      return {};
+    }
+    uint8_t zero[16] = {0};
+    std::vector<uint8_t> out(16);
+    unsigned int outLen = 0;
+    if (PK11_Encrypt(aes.get(), CKM_AES_ECB, nullptr, out.data(), &outLen,
+                     out.size(), zero, sizeof(zero)) != SECSuccess ||
+        outLen != out.size()) {
+      return {};
+    }
+    return out;
   }
 };
 
@@ -1250,46 +1312,231 @@ TEST_F(SoftokenFipsHkdfTest, ExtractNonApprovedKeaWithApprovedSalt) {
   EXPECT_TRUE(Fips(good.get()));
 }
 
-// CKM_CONCATENATE_BASE_AND_KEY of two key agreement outputs (a hybrid shared
-// secret Z || T) is approved only at its full length. A truncated result
-// (CKA_VALUE_LEN shorter than Z || T) is not approved.
-TEST_F(SoftokenFipsHkdfTest, ConcatenateKeaTruncatedNotApproved) {
+// CKM_CONCATENATE_BASE_AND_KEY is never approved, even for two key agreement
+// outputs in the order of a TLS 1.3 hybrid group, at full length. The caller,
+// not the module, would choose the components and their order (IG D.S
+// Scenario 2 items 4 and 5). CKM_NSS_HYBRID_KEM_COMBINE is the approved
+// hybrid KEM combiner.
+TEST_F(SoftokenFipsHkdfTest, ConcatenateNotApproved) {
   ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
   ASSERT_TRUE(slot);
 
-  ScopedPK11SymKey z, t;
-  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, z));
-  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, t));
-  ASSERT_TRUE(Fips(z.get()));
-  ASSERT_TRUE(Fips(t.get()));
-  unsigned int fullLen = PK11_GetKeyLength(z.get()) + PK11_GetKeyLength(t.get());
-  ASSERT_EQ(64U, fullLen);
+  ScopedPK11SymKey p256a, p256b, x25519, mlkem768;
+  ASSERT_NO_FATAL_FAILURE(
+      EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256a));
+  ASSERT_NO_FATAL_FAILURE(
+      EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256b));
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_CURVE25519, x25519));
+  ASSERT_NO_FATAL_FAILURE(MlKemSecret(slot.get(), CKP_ML_KEM_768, mlkem768));
+  ASSERT_TRUE(Fips(p256a.get()));
+  ASSERT_TRUE(Fips(p256b.get()));
+  ASSERT_TRUE(Fips(mlkem768.get()));
 
-  CK_OBJECT_HANDLE tHandle = PK11_GetSymKeyHandle(t.get());
-  SECItem param = {siBuffer, (unsigned char *)&tHandle, sizeof(tHandle)};
-  auto concat = [&](unsigned int keySize) {
-    return ScopedPK11SymKey(PK11_Derive(z.get(), CKM_CONCATENATE_BASE_AND_KEY,
-                                        &param, CKM_HKDF_DERIVE, CKA_DERIVE,
-                                        keySize));
+  // P-256 || ML-KEM-768: the secp256r1mlkem768 order.
+  ScopedPK11SymKey hybridOrder(PK11_ConcatSymKeys(
+      p256a.get(), mlkem768.get(), CKM_HKDF_DERIVE, CKA_DERIVE));
+  ASSERT_TRUE(hybridOrder);
+  EXPECT_FALSE(Fips(hybridOrder.get()));
+
+  // P-256 || X25519: not a pre-defined hybrid scheme.
+  ScopedPK11SymKey p256X25519(PK11_ConcatSymKeys(
+      p256a.get(), x25519.get(), CKM_HKDF_DERIVE, CKA_DERIVE));
+  ASSERT_TRUE(p256X25519);
+  EXPECT_FALSE(Fips(p256X25519.get()));
+
+  // P-256 || P-256.
+  ScopedPK11SymKey p256P256(PK11_ConcatSymKeys(
+      p256a.get(), p256b.get(), CKM_HKDF_DERIVE, CKA_DERIVE));
+  ASSERT_TRUE(p256P256);
+  EXPECT_FALSE(Fips(p256P256.get()));
+}
+
+struct HybridScheme {
+  const char *name;
+  CK_NSS_HYBRID_KEM_SCHEME scheme;
+  SECOidTag curve;
+  CK_ML_KEM_PARAMETER_SET_TYPE paramSet;
+  bool classicalFirst;
+  unsigned int fullLen;
+};
+
+static const HybridScheme kHybridSchemes[] = {
+    {"secp256r1mlkem768", CK_NSS_HYBRID_SECP256R1_MLKEM768,
+     SEC_OID_SECG_EC_SECP256R1, CKP_ML_KEM_768, true, 32 + 32},
+    {"secp384r1mlkem1024", CK_NSS_HYBRID_SECP384R1_MLKEM1024,
+     SEC_OID_SECG_EC_SECP384R1, CKP_ML_KEM_1024, true, 48 + 32},
+    {"mlkem768x25519", CK_NSS_HYBRID_X25519_MLKEM768, SEC_OID_CURVE25519,
+     CKP_ML_KEM_768, false, 32 + 32},
+};
+
+// CKM_NSS_HYBRID_KEM_COMBINE produces each pre-defined scheme's combined
+// secret, in the order the scheme (and so the TLS 1.3 group) defines, and it
+// is approved. The module, not the caller, applies the order: the result is
+// byte for byte the concatenation in that order whichever way round the
+// caller might have meant it.
+TEST_F(SoftokenFipsHkdfTest, HybridCombineApprovedSchemes) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  for (const HybridScheme &hs : kHybridSchemes) {
+    SCOPED_TRACE(hs.name);
+    ScopedPK11SymKey ecdh, kem;
+    ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), hs.curve, ecdh));
+    ASSERT_NO_FATAL_FAILURE(MlKemSecret(slot.get(), hs.paramSet, kem));
+    ASSERT_TRUE(Fips(kem.get()));
+
+    ScopedPK11SymKey combined(HybridCombine(kem.get(), ecdh.get(), hs.scheme));
+    ASSERT_TRUE(combined) << PORT_ErrorToName(PORT_GetError());
+    EXPECT_TRUE(Fips(combined.get()));
+
+    // An explicit full length (CKA_VALUE_LEN) is the same.
+    ScopedPK11SymKey explicitFull(
+        HybridCombine(kem.get(), ecdh.get(), hs.scheme, hs.fullLen));
+    ASSERT_TRUE(explicitFull) << PORT_ErrorToName(PORT_GetError());
+    EXPECT_EQ(hs.fullLen, PK11_GetKeyLength(explicitFull.get()));
+    EXPECT_TRUE(Fips(explicitFull.get()));
+
+    // Compare against the two plain concatenation orders.
+    ScopedPK11SymKey ecdhFirst(PK11_ConcatSymKeys(
+        ecdh.get(), kem.get(), CKM_HKDF_DERIVE, CKA_DERIVE));
+    ScopedPK11SymKey kemFirst(PK11_ConcatSymKeys(kem.get(), ecdh.get(),
+                                                 CKM_HKDF_DERIVE, CKA_DERIVE));
+    ASSERT_TRUE(ecdhFirst);
+    ASSERT_TRUE(kemFirst);
+    std::vector<uint8_t> fp = Fingerprint(combined.get());
+    std::vector<uint8_t> fpEcdhFirst = Fingerprint(ecdhFirst.get());
+    std::vector<uint8_t> fpKemFirst = Fingerprint(kemFirst.get());
+    ASSERT_FALSE(fp.empty());
+    ASSERT_FALSE(fpEcdhFirst.empty());
+    ASSERT_FALSE(fpKemFirst.empty());
+    EXPECT_EQ(fp, Fingerprint(explicitFull.get()));
+    if (hs.classicalFirst) {
+      EXPECT_EQ(fpEcdhFirst, fp);
+      EXPECT_NE(fpKemFirst, fp);
+    } else {
+      EXPECT_EQ(fpKemFirst, fp);
+      EXPECT_NE(fpEcdhFirst, fp);
+    }
+  }
+}
+
+// CKM_NSS_HYBRID_KEM_COMBINE only offers the pre-defined schemes (IG D.S
+// Scenario 2 item 4). Any other combination of components, a swapped base and
+// parameter key, a modified component, an unknown scheme, or a truncated
+// result is refused outright.
+TEST_F(SoftokenFipsHkdfTest, HybridCombineRejectsOtherCombinations) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  ScopedPK11SymKey p256, p384, x25519, mlkem768, mlkem768b, mlkem1024;
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256));
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP384R1, p384));
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_CURVE25519, x25519));
+  ASSERT_NO_FATAL_FAILURE(MlKemSecret(slot.get(), CKP_ML_KEM_768, mlkem768));
+  ASSERT_NO_FATAL_FAILURE(MlKemSecret(slot.get(), CKP_ML_KEM_768, mlkem768b));
+  ASSERT_NO_FATAL_FAILURE(MlKemSecret(slot.get(), CKP_ML_KEM_1024, mlkem1024));
+
+  // Truncated (16 byte) and zero padded (48 byte) P-256 secrets.
+  ScopedPK11SymKey p256Short, p256Long;
+  ASSERT_NO_FATAL_FAILURE(
+      EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256Short, 16));
+  ASSERT_NO_FATAL_FAILURE(
+      EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256Long, 48));
+  // A 32 byte imported key.
+  uint8_t raw[32];
+  memset(raw, 0x42, sizeof(raw));
+  SECItem rawItem = {siBuffer, raw, sizeof(raw)};
+  ScopedPK11SymKey imported(PK11_ImportDataKey(slot.get(), CKM_HKDF_DERIVE,
+                                               PK11_OriginUnwrap, CKA_DERIVE,
+                                               &rawItem, nullptr));
+  ASSERT_TRUE(imported);
+
+  struct Bad {
+    const char *what;
+    PK11SymKey *kem;
+    PK11SymKey *classical;
+    CK_NSS_HYBRID_KEM_SCHEME scheme;
+    int keySize;
+  } bad[] = {
+      // Wrong ML-KEM parameter set for the scheme.
+      {"P-256 + ML-KEM-1024", mlkem1024.get(), p256.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      {"P-384 + ML-KEM-768", mlkem768.get(), p384.get(),
+       CK_NSS_HYBRID_SECP384R1_MLKEM1024, 0},
+      {"X25519 + ML-KEM-1024", mlkem1024.get(), x25519.get(),
+       CK_NSS_HYBRID_X25519_MLKEM768, 0},
+      // Wrong classical curve for the scheme.
+      {"P-384 for secp256r1mlkem768", mlkem768.get(), p384.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      {"X25519 for secp256r1mlkem768", mlkem768.get(), x25519.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      {"P-256 for mlkem768x25519", mlkem768.get(), p256.get(),
+       CK_NSS_HYBRID_X25519_MLKEM768, 0},
+      // No ML-KEM component at all: P-256 + X25519, P-256 + P-256.
+      {"P-256 + X25519", p256.get(), x25519.get(),
+       CK_NSS_HYBRID_X25519_MLKEM768, 0},
+      {"P-256 + P-256", p256.get(), p256.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      // ML-KEM + ML-KEM.
+      {"ML-KEM-768 + ML-KEM-768", mlkem768.get(), mlkem768b.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      // Base and parameter keys swapped.
+      {"swapped secp256r1mlkem768", p256.get(), mlkem768.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      {"swapped mlkem768x25519", x25519.get(), mlkem768.get(),
+       CK_NSS_HYBRID_X25519_MLKEM768, 0},
+      // Not the scheme's own, full length ECDH output.
+      {"truncated P-256", mlkem768.get(), p256Short.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      {"padded P-256", mlkem768.get(), p256Long.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      {"imported classical key", mlkem768.get(), imported.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      {"imported ML-KEM key", imported.get(), p256.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 0},
+      // Unknown schemes.
+      {"scheme 0", mlkem768.get(), p256.get(), 0, 0},
+      {"scheme 99", mlkem768.get(), p256.get(), 99, 0},
+      // Truncated or over-long result.
+      {"truncated result", mlkem768.get(), p256.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 48},
+      {"Z only result", mlkem768.get(), p256.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 32},
+      {"over-long result", mlkem768.get(), p256.get(),
+       CK_NSS_HYBRID_SECP256R1_MLKEM768, 65},
   };
+  for (const Bad &b : bad) {
+    SCOPED_TRACE(b.what);
+    ScopedPK11SymKey combined(
+        HybridCombine(b.kem, b.classical, b.scheme, b.keySize));
+    EXPECT_FALSE(combined);
+  }
 
-  // Full length, implicit (as PK11_ConcatSymKeys() and libssl do it) and
-  // explicit: approved.
-  ScopedPK11SymKey implicitFull(concat(0));
-  ASSERT_TRUE(implicitFull);
-  EXPECT_TRUE(Fips(implicitFull.get()));
-  ScopedPK11SymKey explicitFull(concat(fullLen));
-  ASSERT_TRUE(explicitFull);
-  EXPECT_TRUE(Fips(explicitFull.get()));
+  // Control: the same keys in the pre-defined combination are accepted.
+  ScopedPK11SymKey good(HybridCombine(mlkem768.get(), p256.get(),
+                                      CK_NSS_HYBRID_SECP256R1_MLKEM768));
+  ASSERT_TRUE(good) << PORT_ErrorToName(PORT_GetError());
+  EXPECT_TRUE(Fips(good.get()));
+}
 
-  // Truncated into T, and down to Z alone: not approved.
-  ScopedPK11SymKey partialT(concat(48));
-  ASSERT_TRUE(partialT);
-  EXPECT_EQ(48U, PK11_GetKeyLength(partialT.get()));
-  EXPECT_FALSE(Fips(partialT.get()));
-  ScopedPK11SymKey zOnly(concat(32));
-  ASSERT_TRUE(zOnly);
-  EXPECT_FALSE(Fips(zOnly.get()));
+// The combined secret is not tagged with a scheme, so it can't be used as a
+// component of another hybrid.
+TEST_F(SoftokenFipsHkdfTest, HybridCombineResultNotReusable) {
+  ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
+  ASSERT_TRUE(slot);
+
+  ScopedPK11SymKey p256, mlkem768;
+  ASSERT_NO_FATAL_FAILURE(EcdhSecret(slot.get(), SEC_OID_SECG_EC_SECP256R1, p256));
+  ASSERT_NO_FATAL_FAILURE(MlKemSecret(slot.get(), CKP_ML_KEM_768, mlkem768));
+  ScopedPK11SymKey combined(HybridCombine(mlkem768.get(), p256.get(),
+                                          CK_NSS_HYBRID_SECP256R1_MLKEM768));
+  ASSERT_TRUE(combined);
+  ScopedPK11SymKey again(HybridCombine(mlkem768.get(), combined.get(),
+                                       CK_NSS_HYBRID_SECP256R1_MLKEM768));
+  EXPECT_FALSE(again);
+  ScopedPK11SymKey again2(HybridCombine(combined.get(), p256.get(),
+                                        CK_NSS_HYBRID_SECP256R1_MLKEM768));
+  EXPECT_FALSE(again2);
 }
 
 INSTANTIATE_TEST_SUITE_P(FipsPasswordCases, SoftokenFipsPasswordTest,
@@ -1421,8 +1668,10 @@ enum class Tls13Group {
   kX25519,            // ECDHE X25519 alone
   kSecp256r1Mlkem768, // hybrid, ECDH secret first
   kMlkem768X25519,    // hybrid, ML-KEM secret first
-  kX25519FirstMlkem,  // negative: non-approved X25519 secret first
+  kX25519FirstMlkem,  // negative: plain concatenation, X25519 secret first
   kSecp384r1Mlkem1024, // hybrid, P-384 ECDH secret first, ML-KEM-1024
+  kConcatSecp256r1Mlkem768, // negative: plain concatenation in the
+                            // secp256r1mlkem768 order
 };
 
 struct Tls13FipsCase {
@@ -1515,7 +1764,8 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
   bool hasKem = tc.group == Tls13Group::kSecp256r1Mlkem768 ||
                 tc.group == Tls13Group::kMlkem768X25519 ||
                 tc.group == Tls13Group::kX25519FirstMlkem ||
-                tc.group == Tls13Group::kSecp384r1Mlkem1024;
+                tc.group == Tls13Group::kSecp384r1Mlkem1024 ||
+                tc.group == Tls13Group::kConcatSecp256r1Mlkem768;
   SECOidTag curve = SEC_OID_SECG_EC_SECP256R1;
   if (tc.group == Tls13Group::kX25519 ||
       tc.group == Tls13Group::kMlkem768X25519 ||
@@ -1589,20 +1839,29 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
     std::cerr << tc.name << ": mlkem=" << Fips(kem.get()) << std::endl;
   }
 
-  // Combine, as tls13_HandleClientKeyShare() / tls13_HandleServerKeyShare().
+  // Combine, as tls13_CombineHybridSecrets() does for
+  // tls13_HandleClientKeyShare() / tls13_HandleServerKeyShare().
   ScopedPK11SymKey shared;
   switch (tc.group) {
     case Tls13Group::kSecp256r1:
     case Tls13Group::kX25519:
       shared.reset(PK11_ReferenceSymKey(dhe.get()));
       break;
-    case Tls13Group::kMlkem768X25519:
-      shared.reset(PK11_ConcatSymKeys(kem.get(), dhe.get(), CKM_HKDF_DERIVE,
-                                      CKA_DERIVE));
-      break;
     case Tls13Group::kSecp256r1Mlkem768:
+      shared.reset(HybridCombine(kem.get(), dhe.get(),
+                                 CK_NSS_HYBRID_SECP256R1_MLKEM768));
+      break;
     case Tls13Group::kSecp384r1Mlkem1024:
+      shared.reset(HybridCombine(kem.get(), dhe.get(),
+                                 CK_NSS_HYBRID_SECP384R1_MLKEM1024));
+      break;
+    case Tls13Group::kMlkem768X25519:
+      shared.reset(HybridCombine(kem.get(), dhe.get(),
+                                 CK_NSS_HYBRID_X25519_MLKEM768));
+      break;
+    // Plain concatenation is not the approved hybrid KEM combiner.
     case Tls13Group::kX25519FirstMlkem:
+    case Tls13Group::kConcatSecp256r1Mlkem768:
       shared.reset(PK11_ConcatSymKeys(dhe.get(), kem.get(), CKM_HKDF_DERIVE,
                                       CKA_DERIVE));
       break;
@@ -1666,17 +1925,20 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
   EXPECT_EQ(tc.expectFips, appCtxFips);
 }
 
-// P-256 is approved; X25519 alone is not. The hybrids are approved because
-// the leading component of the concatenated shared secret (P-256 or P-384
-// ECDH, or ML-KEM) is an approved key-establishment output.
+// P-256 is approved; X25519 alone is not. The hybrids are approved when the
+// module combines the secrets with CKM_NSS_HYBRID_KEM_COMBINE (IG D.S
+// Scenario 2), but not when the caller concatenates them itself.
 static const Tls13FipsCase kTls13FipsCases[] = {
     {Tls13Group::kSecp256r1, "secp256r1", PR_TRUE},
     {Tls13Group::kX25519, "x25519", PR_FALSE},
     {Tls13Group::kSecp256r1Mlkem768, "secp256r1mlkem768", PR_TRUE},
     {Tls13Group::kMlkem768X25519, "mlkem768x25519", PR_TRUE},
     {Tls13Group::kSecp384r1Mlkem1024, "secp384r1mlkem1024", PR_TRUE},
-    // Not a TLS group: the approved secret must be the leading component.
+    // Not a TLS group, and plain concatenation.
     {Tls13Group::kX25519FirstMlkem, "x25519_then_mlkem768", PR_FALSE},
+    // The secp256r1mlkem768 order, but plain concatenation.
+    {Tls13Group::kConcatSecp256r1Mlkem768, "concat_secp256r1mlkem768",
+     PR_FALSE},
 };
 
 INSTANTIATE_TEST_SUITE_P(Tls13Groups, SoftokenFipsTls13Test,
