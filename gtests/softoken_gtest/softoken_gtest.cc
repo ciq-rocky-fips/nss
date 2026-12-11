@@ -1672,6 +1672,7 @@ enum class Tls13Group {
   kSecp384r1Mlkem1024, // hybrid, P-384 ECDH secret first, ML-KEM-1024
   kConcatSecp256r1Mlkem768, // negative: plain concatenation in the
                             // secp256r1mlkem768 order
+  kMlkem1024,               // standalone ML-KEM-1024, no (EC)DH component
 };
 
 struct Tls13FipsCase {
@@ -1760,12 +1761,13 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
   ScopedPK11SlotInfo slot(PK11_GetInternalSlot());
   ASSERT_TRUE(slot);
 
-  bool hasEc = true;
+  bool hasEc = tc.group != Tls13Group::kMlkem1024;
   bool hasKem = tc.group == Tls13Group::kSecp256r1Mlkem768 ||
                 tc.group == Tls13Group::kMlkem768X25519 ||
                 tc.group == Tls13Group::kX25519FirstMlkem ||
                 tc.group == Tls13Group::kSecp384r1Mlkem1024 ||
-                tc.group == Tls13Group::kConcatSecp256r1Mlkem768;
+                tc.group == Tls13Group::kConcatSecp256r1Mlkem768 ||
+                tc.group == Tls13Group::kMlkem1024;
   SECOidTag curve = SEC_OID_SECG_EC_SECP256R1;
   if (tc.group == Tls13Group::kX25519 ||
       tc.group == Tls13Group::kMlkem768X25519 ||
@@ -1775,8 +1777,10 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
     curve = SEC_OID_SECG_EC_SECP384R1;
   }
   CK_ML_KEM_PARAMETER_SET_TYPE paramSet =
-      (tc.group == Tls13Group::kSecp384r1Mlkem1024) ? CKP_ML_KEM_1024
-                                                    : CKP_ML_KEM_768;
+      (tc.group == Tls13Group::kSecp384r1Mlkem1024 ||
+       tc.group == Tls13Group::kMlkem1024)
+          ? CKP_ML_KEM_1024
+          : CKP_ML_KEM_768;
 
   // Early secret: HKDF-Extract(0, 0) with a zero data key, then
   // Derive-Secret(., "derived", "").
@@ -1846,6 +1850,9 @@ TEST_P(SoftokenFipsTls13Test, KeyScheduleIndicator) {
     case Tls13Group::kSecp256r1:
     case Tls13Group::kX25519:
       shared.reset(PK11_ReferenceSymKey(dhe.get()));
+      break;
+    case Tls13Group::kMlkem1024:
+      shared.reset(PK11_ReferenceSymKey(kem.get()));
       break;
     case Tls13Group::kSecp256r1Mlkem768:
       shared.reset(HybridCombine(kem.get(), dhe.get(),
@@ -1939,6 +1946,8 @@ static const Tls13FipsCase kTls13FipsCases[] = {
     // The secp256r1mlkem768 order, but plain concatenation.
     {Tls13Group::kConcatSecp256r1Mlkem768, "concat_secp256r1mlkem768",
      PR_FALSE},
+    // Standalone ML-KEM: the approved KEM secret is used directly.
+    {Tls13Group::kMlkem1024, "mlkem1024", PR_TRUE},
 };
 
 INSTANTIATE_TEST_SUITE_P(Tls13Groups, SoftokenFipsTls13Test,
