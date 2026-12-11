@@ -187,6 +187,65 @@ TEST_P(Pkcs11KEMTest, KemWrongObjectTypeTest) {
   EXPECT_EQ(CKR_KEY_TYPE_INCONSISTENT, crv);
 }
 
+// Copying a token key to a session key is a C_CopyObject on the token side,
+// which reassembles the key from its stored attributes rather than copying an
+// in-memory object (stfk_CopyTokenPrivateKey / stfk_CopyTokenPublicKey).
+TEST_P(Pkcs11KEMTest, TokenKeyCopiesToASessionKey) {
+  if (keyGenMech() != CKM_ML_KEM_KEY_PAIR_GEN) {
+    // Token key pair generation with the vendor mechanisms fails
+    // (SEC_ERROR_BAD_DATA), independently of the copy under test.
+    GTEST_SKIP() << "token keys need CKM_ML_KEM_KEY_PAIR_GEN";
+  }
+  ScopedPK11SlotInfo slot(PK11_GetInternalKeySlot());
+  ASSERT_NE(nullptr, slot);
+  if (PK11_NeedLogin(slot.get())) {
+    ASSERT_EQ(SECSuccess, PK11_Authenticate(slot.get(), PR_TRUE, nullptr));
+  }
+
+  CK_NSS_KEM_PARAMETER_SET_TYPE paramSet = GetParam();
+  SECKEYPublicKey *pubRaw = nullptr;
+  ScopedSECKEYPrivateKey tokenPriv(
+      PK11_GenerateKeyPair(slot.get(), keyGenMech(), &paramSet, &pubRaw,
+                           PR_TRUE /* token */, PR_FALSE, nullptr));
+  ScopedSECKEYPublicKey tokenPub(pubRaw);
+  ASSERT_NE(nullptr, tokenPriv) << PORT_ErrorToString(PORT_GetError());
+  ASSERT_NE(nullptr, tokenPub);
+
+  ScopedSECKEYPrivateKey sessionPriv(
+      PK11_CopyTokenPrivKeyToSessionPrivKey(slot.get(), tokenPriv.get()));
+  EXPECT_NE(nullptr, sessionPriv) << PORT_ErrorToString(PORT_GetError());
+  if (sessionPriv) {
+    EXPECT_EQ(kyberKey, sessionPriv->keyType);
+    SECItem isToken = {siBuffer, nullptr, 0};
+    ASSERT_EQ(SECSuccess,
+              PK11_ReadRawAttribute(PK11_TypePrivKey, sessionPriv.get(),
+                                    CKA_TOKEN, &isToken));
+    ASSERT_EQ(1U, isToken.len);
+    EXPECT_EQ(CK_FALSE, isToken.data[0]);
+    SECITEM_FreeItem(&isToken, PR_FALSE);
+
+    // The session copy decapsulates to the same shared secret.
+    ScopedSECItem ciphertext;
+    ScopedPK11SymKey sharedSecret(Encapsulate(tokenPub, CKM_HKDF_DERIVE,
+                                              PK11_ATTR_SESSION, CKF_DERIVE,
+                                              &ciphertext));
+    ASSERT_NE(nullptr, sharedSecret);
+    ScopedPK11SymKey sharedSecret2(Decapsulate(
+        sessionPriv, ciphertext, CKM_HKDF_DERIVE, PK11_ATTR_SESSION,
+        CKF_DERIVE));
+    ASSERT_NE(nullptr, sharedSecret2);
+    SECItem *item1 = getRawKeyData(sharedSecret);
+    SECItem *item2 = getRawKeyData(sharedSecret2);
+    NSS_DECLASSIFY(item1->data, item1->len);
+    NSS_DECLASSIFY(item2->data, item2->len);
+    EXPECT_EQ(0, SECITEM_CompareItem(item1, item2));
+  }
+
+  EXPECT_EQ(SECSuccess,
+            PK11_DeleteTokenPrivateKey(tokenPriv.release(), PR_TRUE));
+  EXPECT_EQ(SECSuccess, PK11_DeleteTokenPublicKey(tokenPub.release()));
+}
+
 #ifndef NSS_DISABLE_KYBER
 INSTANTIATE_TEST_SUITE_P(Pkcs11KEMTest, Pkcs11KEMTest,
                          ::testing::Values(CKP_NSS_KYBER_768_ROUND3,
