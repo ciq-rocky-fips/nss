@@ -48,6 +48,34 @@ TEST_P(TlsKeyExchangeTest13, Secp384r1Mlkem1024Supported) {
             ssl_auth_rsa_sign, ssl_sig_rsa_pss_rsae_sha256);
 }
 
+TEST_P(TlsKeyExchangeTest13, Mlkem768Supported) {
+  EnsureKeyShareSetup();
+  ConfigNamedGroups({ssl_grp_kem_mlkem768});
+
+  Connect();
+  CheckKeys(ssl_kea_kem, ssl_grp_kem_mlkem768, ssl_auth_rsa_sign,
+            ssl_sig_rsa_pss_rsae_sha256);
+}
+
+TEST_P(TlsKeyExchangeTest13, Mlkem768ClientDisabledByPolicy) {
+  EnsureKeyShareSetup();
+  client_->SetPolicy(SEC_OID_ML_KEM_768, 0, NSS_USE_ALG_IN_SSL_KX);
+  ConfigNamedGroups({ssl_grp_kem_mlkem768, ssl_grp_ec_secp256r1});
+
+  Connect();
+  CheckKEXDetails({ssl_grp_ec_secp256r1}, {ssl_grp_ec_secp256r1});
+}
+
+TEST_P(TlsKeyExchangeTest13, Mlkem768ServerDisabledByPolicy) {
+  EnsureKeyShareSetup();
+  server_->SetPolicy(SEC_OID_ML_KEM_768, 0, NSS_USE_ALG_IN_SSL_KX);
+  ConfigNamedGroups({ssl_grp_kem_mlkem768, ssl_grp_ec_secp256r1});
+
+  Connect();
+  CheckKEXDetails({ssl_grp_kem_mlkem768, ssl_grp_ec_secp256r1},
+                  {ssl_grp_kem_mlkem768}, ssl_grp_ec_secp256r1);
+}
+
 TEST_P(TlsKeyExchangeTest13, Mlkem1024Supported) {
   EnsureKeyShareSetup();
   ConfigNamedGroups({ssl_grp_kem_mlkem1024});
