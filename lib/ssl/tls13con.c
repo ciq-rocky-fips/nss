@@ -690,7 +690,10 @@ tls13_SetupClientHello(sslSocket *ss, sslClientHelloType chType)
         }
         /* only send one hybrid key share no matter how many key
          * shares we send */
-        if (ss->namedGroupPreferences[i]->keaType == ssl_kea_ecdh_hybrid)  {
+        /* a standalone KEM share counts as a hybrid one here: send at
+         * most one share containing an ML-KEM key */
+        if (ss->namedGroupPreferences[i]->keaType == ssl_kea_ecdh_hybrid ||
+            ss->namedGroupPreferences[i]->keaType == ssl_kea_kem)  {
             if (has_hybrid) {
                 continue; /* already have one skip*/
             }
