@@ -269,6 +269,7 @@ typedef enum {
     ssl_grp_ffdhe_4096 = 258,
     ssl_grp_ffdhe_6144 = 259,
     ssl_grp_ffdhe_8192 = 260,
+    ssl_grp_kem_mlkem768 = 513,  /* draft-ietf-tls-mlkem */
     ssl_grp_kem_mlkem1024 = 514, /* draft-ietf-tls-mlkem */
     ssl_grp_kem_secp256r1mlkem768 = 4587,
     ssl_grp_kem_secp384r1mlkem1024 = 4589,

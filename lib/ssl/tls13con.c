@@ -388,6 +388,7 @@ tls13_CreateKEMKeyPair(sslSocket *ss, const sslNamedGroupDef *groupDef,
             break;
         case ssl_grp_kem_mlkem768x25519:
         case ssl_grp_kem_secp256r1mlkem768:
+        case ssl_grp_kem_mlkem768:
             mechanism = CKM_ML_KEM_KEY_PAIR_GEN;
             paramSet = CKP_ML_KEM_768;
             break;
@@ -819,6 +820,9 @@ tls13_ImportKEMKeyShare(SECKEYPublicKey *peerKey, TLS13KeyShareEntry *entry)
         case ssl_grp_kem_secp384r1mlkem1024:
             expected_len = SECP384_PUBLIC_KEY_BYTES + MLKEM1024_PUBLIC_KEY_BYTES;
             break;
+        case ssl_grp_kem_mlkem768:
+            expected_len = KYBER768_PUBLIC_KEY_BYTES;
+            break;
         case ssl_grp_kem_mlkem1024:
             expected_len = MLKEM1024_PUBLIC_KEY_BYTES;
             break;
@@ -862,6 +866,12 @@ tls13_ImportKEMKeyShare(SECKEYPublicKey *peerKey, TLS13KeyShareEntry *entry)
             /* key_exchange.data is `secp384 || mlkem1024` */
             pk.data = entry->key_exchange.data + SECP384_PUBLIC_KEY_BYTES;
             pk.len = MLKEM1024_PUBLIC_KEY_BYTES;
+            break;
+        case ssl_grp_kem_mlkem768:
+            peerKey->keyType = kyberKey;
+            peerKey->u.kyber.params = params_ml_kem768;
+            pk.data = entry->key_exchange.data;
+            pk.len = KYBER768_PUBLIC_KEY_BYTES;
             break;
         case ssl_grp_kem_mlkem1024:
             peerKey->keyType = kyberKey;
@@ -922,6 +932,14 @@ tls13_HandleKEMCiphertext(sslSocket *ss, TLS13KeyShareEntry *entry, sslKeyPair *
             }
             ct.data = entry->key_exchange.data + SECP384_PUBLIC_KEY_BYTES;
             ct.len = MLKEM1024_CIPHERTEXT_BYTES;
+            break;
+        case ssl_grp_kem_mlkem768:
+            if (entry->key_exchange.len != KYBER768_CIPHERTEXT_BYTES) {
+                ssl_MapLowLevelError(SSL_ERROR_RX_MALFORMED_KEY_SHARE);
+                return SECFailure;
+            }
+            ct.data = entry->key_exchange.data;
+            ct.len = KYBER768_CIPHERTEXT_BYTES;
             break;
         case ssl_grp_kem_mlkem1024:
             if (entry->key_exchange.len != MLKEM1024_CIPHERTEXT_BYTES) {

@@ -2295,6 +2295,9 @@ SECOID_Init(void)
      *   NSS_SetAlgorithmPolicy(SEC_OID_ML_KEM_1024, NSS_USE_ALG_IN_SSL_KX, 0);
      * before it is offered in the supported_groups extension. */
     (void)NSS_SetAlgorithmPolicy(SEC_OID_ML_KEM_1024, 0, NSS_USE_ALG_IN_SSL_KX);
+    /* Likewise the pure ML-KEM-768 group: opt in with the "MLKEM768" policy
+     * name or NSS_SetAlgorithmPolicy(SEC_OID_ML_KEM_768, ...). */
+    (void)NSS_SetAlgorithmPolicy(SEC_OID_ML_KEM_768, 0, NSS_USE_ALG_IN_SSL_KX);
 
     return (SECSuccess);
 }
