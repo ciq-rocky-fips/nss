@@ -2858,6 +2858,72 @@ loser:
     return SECFailure;
 }
 
+/* Combine the (EC)DHE and ML-KEM shared secrets of a hybrid group into the
+ * shared secret for the key schedule.
+ *
+ * For the standard hybrid groups the token combines them with
+ * CKM_NSS_HYBRID_KEM_COMBINE. The token then enforces the group's components
+ * and applies its concatenation order itself, as FIPS 140-3 IG D.S Scenario 2
+ * requires of an approved hybrid KEM. If the token can't do that (or for the
+ * pre-standard xyber768d00), concatenate the secrets here instead. The
+ * result is then not FIPS approved. */
+static PK11SymKey *
+tls13_CombineHybridSecrets(const sslNamedGroupDef *group,
+                           PK11SymKey *dheSecret, PK11SymKey *kemSecret)
+{
+    CK_NSS_HYBRID_KEM_COMBINE_PARAMS params;
+    SECItem paramItem = { siBuffer, (unsigned char *)&params, sizeof(params) };
+    PK11SlotInfo *kemSlot;
+    PK11SlotInfo *dheSlot;
+    PRBool useCombiner;
+    PRBool dheFirst;
+
+    switch (group->name) {
+        case ssl_grp_kem_secp256r1mlkem768:
+            params.scheme = CK_NSS_HYBRID_SECP256R1_MLKEM768;
+            dheFirst = PR_TRUE;
+            break;
+        case ssl_grp_kem_secp384r1mlkem1024:
+            params.scheme = CK_NSS_HYBRID_SECP384R1_MLKEM1024;
+            dheFirst = PR_TRUE;
+            break;
+        case ssl_grp_kem_mlkem768x25519:
+            params.scheme = CK_NSS_HYBRID_X25519_MLKEM768;
+            dheFirst = PR_FALSE;
+            break;
+        case ssl_grp_kem_xyber768d00:
+            return PK11_ConcatSymKeys(dheSecret, kemSecret, CKM_HKDF_DERIVE,
+                                      CKA_DERIVE);
+        default:
+            PORT_Assert(0);
+            PORT_SetError(SEC_ERROR_LIBRARY_FAILURE);
+            return NULL;
+    }
+
+    kemSlot = PK11_GetSlotFromKey(kemSecret);
+    dheSlot = PK11_GetSlotFromKey(dheSecret);
+    useCombiner = (kemSlot != NULL) && (kemSlot == dheSlot) &&
+                  PK11_DoesMechanism(kemSlot, CKM_NSS_HYBRID_KEM_COMBINE);
+    if (kemSlot) {
+        PK11_FreeSlot(kemSlot);
+    }
+    if (dheSlot) {
+        PK11_FreeSlot(dheSlot);
+    }
+
+    if (useCombiner) {
+        params.hClassicalSecret = PK11_GetSymKeyHandle(dheSecret);
+        return PK11_Derive(kemSecret, CKM_NSS_HYBRID_KEM_COMBINE, &paramItem,
+                           CKM_HKDF_DERIVE, CKA_DERIVE, 0);
+    }
+    if (dheFirst) {
+        return PK11_ConcatSymKeys(dheSecret, kemSecret, CKM_HKDF_DERIVE,
+                                  CKA_DERIVE);
+    }
+    return PK11_ConcatSymKeys(kemSecret, dheSecret, CKM_HKDF_DERIVE,
+                              CKA_DERIVE);
+}
+
 /* Called from tls13_HandleClientHello.
  *
  * Caller must hold Handshake and RecvBuf locks.
@@ -2914,23 +2980,11 @@ tls13_HandleClientKeyShare(sslSocket *ss, TLS13KeyShareEntry *peerShare)
         if (rv != SECSuccess) {
             goto loser; /* Error set by tls13_HandleKEMKey */
         }
-        switch (peerShare->group->name) {
-            case ssl_grp_kem_secp384r1mlkem1024:
-            case ssl_grp_kem_secp256r1mlkem768:
-            case ssl_grp_kem_xyber768d00:
-                ss->ssl3.hs.dheSecret = PK11_ConcatSymKeys(dheSecret, kemSecret, CKM_HKDF_DERIVE, CKA_DERIVE);
-                break;
-            case ssl_grp_kem_mlkem768x25519:
-                ss->ssl3.hs.dheSecret = PK11_ConcatSymKeys(kemSecret, dheSecret, CKM_HKDF_DERIVE, CKA_DERIVE);
-                break;
-            default:
-                PORT_Assert(0);
-                PORT_SetError(SEC_ERROR_LIBRARY_FAILURE);
-                ss->ssl3.hs.dheSecret = NULL;
-                break;
-        }
+        ss->ssl3.hs.dheSecret = tls13_CombineHybridSecrets(peerShare->group,
+                                                            dheSecret,
+                                                            kemSecret);
         if (!ss->ssl3.hs.dheSecret) {
-            goto loser; /* Error set by PK11_ConcatSymKeys */
+            goto loser; /* Error set by tls13_CombineHybridSecrets */
         }
         keyPair->kemCt = ciphertext;
         PK11_FreeSymKey(dheSecret);
@@ -3778,23 +3832,11 @@ tls13_HandleServerKeyShare(sslSocket *ss)
         if (rv != SECSuccess) {
             goto loser; /* Error set by tls13_HandleKEMCiphertext */
         }
-        switch (entry->group->name) {
-            case ssl_grp_kem_secp384r1mlkem1024:
-            case ssl_grp_kem_secp256r1mlkem768:
-            case ssl_grp_kem_xyber768d00:
-                ss->ssl3.hs.dheSecret = PK11_ConcatSymKeys(dheSecret, kemSecret, CKM_HKDF_DERIVE, CKA_DERIVE);
-                break;
-            case ssl_grp_kem_mlkem768x25519:
-                ss->ssl3.hs.dheSecret = PK11_ConcatSymKeys(kemSecret, dheSecret, CKM_HKDF_DERIVE, CKA_DERIVE);
-                break;
-            default:
-                PORT_Assert(0);
-                PORT_SetError(SEC_ERROR_LIBRARY_FAILURE);
-                ss->ssl3.hs.dheSecret = NULL;
-                break;
-        }
+        ss->ssl3.hs.dheSecret = tls13_CombineHybridSecrets(entry->group,
+                                                            dheSecret,
+                                                            kemSecret);
         if (!ss->ssl3.hs.dheSecret) {
-            goto loser; /* Error set by PK11_ConcatSymKeys */
+            goto loser; /* Error set by tls13_CombineHybridSecrets */
         }
         PK11_FreeSymKey(dheSecret);
         PK11_FreeSymKey(kemSecret);

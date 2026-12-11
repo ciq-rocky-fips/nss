@@ -9524,6 +9524,178 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
         }
 #endif /* NSS_DISABLE_DEPRECATED_SEED */
 
+        /* Hybrid KEM shared secret (FIPS 140-3 IG D.S Scenario 2). The
+         * module only offers the pre-defined hybrid schemes, and it, not the
+         * caller, applies each scheme's concatenation order. The base key is
+         * the ML-KEM shared secret, and the parameter names the scheme and
+         * the classical (ECDH / X25519) shared secret. */
+        case CKM_NSS_HYBRID_KEM_COMBINE: {
+            CK_NSS_HYBRID_KEM_COMBINE_PARAMS *hybridParams;
+            SFTKObject *classicalKey;
+            SFTKAttribute *first, *second;
+            SFTKKeaAlg kemAlg = SFTK_KEA_ALG_NONE;
+            SFTKKeaAlg classicalAlg = SFTK_KEA_ALG_NONE;
+            CK_ULONG classicalLen = 0;
+            PRBool classicalFirst = PR_FALSE;
+            PRBool classicalApproved = PR_TRUE;
+
+            if ((pMechanism->pParameter == NULL) ||
+                (pMechanism->ulParameterLen !=
+                 sizeof(CK_NSS_HYBRID_KEM_COMBINE_PARAMS))) {
+                crv = CKR_MECHANISM_PARAM_INVALID;
+                break;
+            }
+            hybridParams =
+                (CK_NSS_HYBRID_KEM_COMBINE_PARAMS *)pMechanism->pParameter;
+            switch (hybridParams->scheme) {
+                case CK_NSS_HYBRID_SECP256R1_MLKEM768:
+                    kemAlg = SFTK_KEA_ALG_ML_KEM_768;
+                    classicalAlg = SFTK_KEA_ALG_ECDH_P256;
+                    classicalLen = 32;
+                    classicalFirst = PR_TRUE;
+                    classicalApproved = PR_TRUE;
+                    break;
+                case CK_NSS_HYBRID_SECP384R1_MLKEM1024:
+                    kemAlg = SFTK_KEA_ALG_ML_KEM_1024;
+                    classicalAlg = SFTK_KEA_ALG_ECDH_P384;
+                    classicalLen = 48;
+                    classicalFirst = PR_TRUE;
+                    classicalApproved = PR_TRUE;
+                    break;
+                case CK_NSS_HYBRID_X25519_MLKEM768:
+                    kemAlg = SFTK_KEA_ALG_ML_KEM_768;
+                    classicalAlg = SFTK_KEA_ALG_X25519;
+                    classicalLen = 32;
+                    classicalFirst = PR_FALSE;
+                    /* X25519 is non-approved, no security claimed. It is
+                     * only allowed inside this hybrid scheme. */
+                    classicalApproved = PR_FALSE;
+                    break;
+                default:
+                    crv = CKR_MECHANISM_PARAM_INVALID;
+                    break;
+            }
+            if (crv != CKR_OK) {
+                break;
+            }
+
+            /* The ML-KEM secret must be the full output of the scheme's
+             * ML-KEM parameter set. */
+            if ((sourceKey->source != SFTK_SOURCE_KEA) ||
+                (sourceKey->keaAlg != kemAlg)) {
+                crv = CKR_KEY_TYPE_INCONSISTENT;
+                break;
+            }
+            if (att->attrib.ulValueLen != KYBER_SHARED_SECRET_BYTES) {
+                crv = CKR_KEY_SIZE_RANGE;
+                break;
+            }
+
+            crv = sftk_DeriveSensitiveCheck(sourceKey, key, PR_FALSE);
+            if (crv != CKR_OK) {
+                break;
+            }
+
+            session = sftk_SessionFromHandle(hSession);
+            if (session == NULL) {
+                crv = CKR_SESSION_HANDLE_INVALID;
+                break;
+            }
+            classicalKey = sftk_ObjectFromHandle(hybridParams->hClassicalSecret,
+                                                 session);
+            sftk_FreeSession(session);
+            if (classicalKey == NULL) {
+                crv = CKR_KEY_HANDLE_INVALID;
+                break;
+            }
+
+            /* The classical secret must be the full, unmodified shared
+             * secret of the scheme's curve. */
+            if ((classicalKey->source != SFTK_SOURCE_KEA) ||
+                (classicalKey->keaAlg != classicalAlg)) {
+                sftk_FreeObject(classicalKey);
+                crv = CKR_KEY_TYPE_INCONSISTENT;
+                break;
+            }
+
+            if (sftk_isTrue(classicalKey, CKA_SENSITIVE)) {
+                crv = sftk_forceAttribute(key, CKA_SENSITIVE, &cktrue,
+                                          sizeof(CK_BBOOL));
+                if (crv != CKR_OK) {
+                    sftk_FreeObject(classicalKey);
+                    break;
+                }
+            }
+            if (sftk_hasAttribute(classicalKey, CKA_EXTRACTABLE) &&
+                !sftk_isTrue(classicalKey, CKA_EXTRACTABLE)) {
+                crv = sftk_forceAttribute(key, CKA_EXTRACTABLE, &ckfalse,
+                                          sizeof(CK_BBOOL));
+                if (crv != CKR_OK) {
+                    sftk_FreeObject(classicalKey);
+                    break;
+                }
+            }
+
+            att2 = sftk_FindAttribute(classicalKey, CKA_VALUE);
+            if (att2 == NULL) {
+                sftk_FreeObject(classicalKey);
+                crv = CKR_KEY_HANDLE_INVALID;
+                break;
+            }
+            if (att2->attrib.ulValueLen != classicalLen) {
+                sftk_FreeAttribute(att2);
+                sftk_FreeObject(classicalKey);
+                crv = CKR_KEY_SIZE_RANGE;
+                break;
+            }
+
+            /* The result is always the full combined secret. It can't be
+             * truncated. */
+            tmpKeySize = att->attrib.ulValueLen + att2->attrib.ulValueLen;
+            if (keySize == 0) {
+                keySize = tmpKeySize;
+            }
+            if (keySize != tmpKeySize) {
+                sftk_FreeAttribute(att2);
+                sftk_FreeObject(classicalKey);
+                crv = CKR_TEMPLATE_INCONSISTENT;
+                break;
+            }
+
+            buf = (unsigned char *)PORT_Alloc(tmpKeySize);
+            if (buf == NULL) {
+                sftk_FreeAttribute(att2);
+                sftk_FreeObject(classicalKey);
+                crv = CKR_HOST_MEMORY;
+                break;
+            }
+            first = classicalFirst ? att2 : att;
+            second = classicalFirst ? att : att2;
+            PORT_Memcpy(buf, first->attrib.pValue, first->attrib.ulValueLen);
+            PORT_Memcpy(buf + first->attrib.ulValueLen,
+                        second->attrib.pValue, second->attrib.ulValueLen);
+
+            crv = sftk_forceAttribute(key, CKA_VALUE, buf, tmpKeySize);
+            PORT_ZFree(buf, tmpKeySize);
+
+            /* The combined secret is a key establishment output for the
+             * following KDF (the TLS 1.3 HKDF-Extract checks this). It is not
+             * tagged with a scheme, so it can't be combined again. */
+            key->source = SFTK_SOURCE_KEA;
+
+            /* The ML-KEM secret's FIPS status (and this mechanism's) was
+             * checked against the algorithm table above. An approved
+             * classical component must itself be approved; X25519 is
+             * allowed, with no security claimed. */
+            if (sftk_hasFIPS(key)) {
+                sftk_setFIPS(key, !classicalApproved ||
+                                      sftk_hasFIPS(classicalKey));
+            }
+            sftk_FreeAttribute(att2);
+            sftk_FreeObject(classicalKey);
+            break;
+        }
+
         case CKM_CONCATENATE_BASE_AND_KEY: {
             SFTKObject *paramKey;
 
@@ -9595,29 +9767,11 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
             /* preserve the source of the original base key */
             key->source = sourceKey->source;
 
-            /* make sure this is fully fips approved, and mark it
-             * unapproved if not. Concatenation is only approved when it
-             * forms a hybrid shared secret Z' = Z || T (SP 800-56C Rev. 2)
-             * that will feed an approved KDF:
-             *  - the base key Z must be a FIPS approved key agreement / KEM
-             *    output (ECDH, DH or ML-KEM). Its FIPS status was already
-             *    checked against the algorithm table above.
-             *  - the appended key T must also be a key agreement / KEM
-             *    output, but need not be approved: SP 800-56C Rev. 2 allows
-             *    T to come from any method, with no security claimed for it.
-             * This approves the TLS 1.3 hybrids secp256r1mlkem768 and
-             * secp384r1mlkem1024 (ECDH || ML-KEM) and mlkem768x25519
-             * (ML-KEM || X25519). Concatenating any other keys (imported,
-             * generated, or KDF output) is not approved.
-             *  - the result must be the full, untruncated Z || T. A
-             *    truncated value (a CKA_VALUE_LEN, or a key type length,
-             *    shorter than the concatenation) is not the hybrid shared
-             *    secret, and could drop some or all of T, or part of Z. */
-            if (sftk_hasFIPS(key)) {
-                sftk_setFIPS(key, (sourceKey->source == SFTK_SOURCE_KEA) &&
-                                  (paramKey->source == SFTK_SOURCE_KEA) &&
-                                  (keySize == tmpKeySize));
-            }
+            /* Concatenation is not an approved service, and in particular
+             * it is not the hybrid KEM combiner: the caller, not the
+             * module, would choose the components and their order. Use
+             * CKM_NSS_HYBRID_KEM_COMBINE for the hybrid KEM schemes. */
+            sftk_setFIPS(key, PR_FALSE);
             sftk_FreeAttribute(att2);
             sftk_FreeObject(paramKey);
             break;
@@ -9926,6 +10080,7 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
             CK_ECDH1_DERIVE_PARAMS *mechParams;
             NSSLOWKEYPrivateKey *privKey;
             PLArenaPool *arena = NULL;
+            SFTKKeaAlg keaAlg = SFTK_KEA_ALG_NONE;
 
             /* Check mechanism parameters */
             mechParams = (CK_ECDH1_DERIVE_PARAMS *)pMechanism->pParameter;
@@ -9944,6 +10099,21 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
 
             /* Now we are working with a non-NULL private key */
             SECITEM_CopyItem(NULL, &ecScalar, &privKey->u.ec.privateValue);
+
+            /* remember the curve for the hybrid KEM combiner */
+            switch (privKey->u.ec.ecParams.name) {
+                case ECCurve_NIST_P256:
+                    keaAlg = SFTK_KEA_ALG_ECDH_P256;
+                    break;
+                case ECCurve_NIST_P384:
+                    keaAlg = SFTK_KEA_ALG_ECDH_P384;
+                    break;
+                case ECCurve25519:
+                    keaAlg = SFTK_KEA_ALG_X25519;
+                    break;
+                default:
+                    break;
+            }
 
             ecPoint.data = mechParams->pPublicData;
             ecPoint.len = mechParams->ulPublicDataLen;
@@ -10038,6 +10208,11 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
                 secretlen = keySize;
             }
             key->source = SFTK_SOURCE_KEA;
+            /* Only the raw, full length shared secret Z identifies the
+             * scheme. A KDF output, or a truncated or padded Z, does not. */
+            if ((mechParams->kdf == CKD_NULL) && (secretlen == tmp.len)) {
+                key->keaAlg = keaAlg;
+            }
 
             sftk_forceAttribute(key, CKA_VALUE, secret, secretlen);
             PORT_ZFree(tmp.data, tmp.len);

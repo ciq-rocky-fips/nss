@@ -416,6 +416,19 @@
 #define CKM_NSS_ML_KEM_KEY_PAIR_GEN (CKM_NSS + 48)
 #define CKM_NSS_ML_KEM (CKM_NSS + 49)
 
+/* Hybrid KEM shared secret combination (FIPS 140-3 IG D.S Scenario 2).
+ * The base key is the ML-KEM shared secret; the parameter is a
+ * CK_NSS_HYBRID_KEM_COMBINE_PARAMS naming the pre-defined hybrid scheme and
+ * the classical (ECDH) shared secret. The token concatenates the two secrets
+ * in the order the scheme defines, and the result is fed to an approved KDF
+ * (e.g. the TLS 1.3 HKDF key schedule). Only the pre-defined schemes below
+ * are accepted, and each component must be the full, unmodified output of
+ * the scheme's own key establishment algorithm.
+ *
+ * This is a downstream mechanism. It is numbered well clear of the upstream
+ * NSS sequence so that a future upstream mechanism can't collide with it. */
+#define CKM_NSS_HYBRID_KEM_COMBINE (CKM_NSS + 0x1000)
+
 /*
  * HISTORICAL:
  * Do not attempt to use these. They are only used by NSS's internal
@@ -519,6 +532,23 @@ typedef struct CK_NSS_AEAD_PARAMS {
 typedef CK_ULONG CK_NSS_VALIDATION_TYPE;
 
 typedef CK_ULONG CK_NSS_KEM_PARAMETER_SET_TYPE;
+
+/* Pre-defined hybrid KEM schemes for CKM_NSS_HYBRID_KEM_COMBINE. The
+ * combined shared secret for each one is:
+ *   CK_NSS_HYBRID_SECP256R1_MLKEM768:  P-256 ECDH secret || ML-KEM-768 secret
+ *   CK_NSS_HYBRID_SECP384R1_MLKEM1024: P-384 ECDH secret || ML-KEM-1024 secret
+ *   CK_NSS_HYBRID_X25519_MLKEM768:     ML-KEM-768 secret || X25519 secret
+ * as in the TLS 1.3 groups SecP256r1MLKEM768, SecP384r1MLKEM1024 and
+ * X25519MLKEM768. */
+typedef CK_ULONG CK_NSS_HYBRID_KEM_SCHEME;
+#define CK_NSS_HYBRID_SECP256R1_MLKEM768 1UL
+#define CK_NSS_HYBRID_SECP384R1_MLKEM1024 2UL
+#define CK_NSS_HYBRID_X25519_MLKEM768 3UL
+
+typedef struct CK_NSS_HYBRID_KEM_COMBINE_PARAMS {
+    CK_NSS_HYBRID_KEM_SCHEME scheme;
+    CK_OBJECT_HANDLE hClassicalSecret; /* the ECDH / X25519 shared secret */
+} CK_NSS_HYBRID_KEM_COMBINE_PARAMS;
 
 /* Mandatory parameter for the CKM_NSS_HKDF_* key deriviation mechanisms.
    See RFC 5869.

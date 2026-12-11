@@ -1197,6 +1197,7 @@ sftk_NewObject(SFTKSlot *slot)
     /* initialize the FIPS flag properly */
     sftk_setFIPS(object, sftk_isFIPS(slot->slotID));
     object->source = SFTK_SOURCE_DEFAULT;
+    object->keaAlg = SFTK_KEA_ALG_NONE;
 
     object->refCount = 1;
     object->type = SFTK_SESSION_OBJECT_TYPE;
@@ -1820,6 +1821,7 @@ sftk_CopyObject(SFTKObject *destObject, SFTKObject *srcObject)
 
     destObject->validation_value = srcObject->validation_value;
     destObject->source = srcObject->source;
+    destObject->keaAlg = srcObject->keaAlg;
     if (src_so == NULL) {
         return sftk_CopyTokenObject(destObject, srcObject);
     }
@@ -2223,6 +2225,7 @@ sftk_NewTokenObject(SFTKSlot *slot, SECItem *dbKey, CK_OBJECT_HANDLE handle)
     /* initialize the FIPS flag properly */
     sftk_setFIPS(object, sftk_isFIPS(slot->slotID));
     object->source = SFTK_SOURCE_DEFAULT;
+    object->keaAlg = SFTK_KEA_ALG_NONE;
     object->objectInfo = NULL;
     object->infoFree = NULL;
     if (!hasLocks) {
