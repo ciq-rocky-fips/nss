@@ -166,6 +166,21 @@ typedef enum {
 } SFTKSource;
 
 /*
+ * The key establishment scheme that produced a shared secret. Only set on
+ * the full, unmodified output of the scheme (SFTK_SOURCE_KEA). Used by
+ * CKM_NSS_HYBRID_KEM_COMBINE to restrict the hybrid KEM to its pre-defined
+ * component combinations (FIPS 140-3 IG D.S Scenario 2).
+ */
+typedef enum {
+    SFTK_KEA_ALG_NONE = 0,
+    SFTK_KEA_ALG_ECDH_P256,
+    SFTK_KEA_ALG_ECDH_P384,
+    SFTK_KEA_ALG_X25519,
+    SFTK_KEA_ALG_ML_KEM_768,
+    SFTK_KEA_ALG_ML_KEM_1024
+} SFTKKeaAlg;
+
+/*
  * attribute values of an object.
  */
 struct SFTKAttributeStr {
@@ -209,6 +224,7 @@ struct SFTKObjectStr {
     SFTKFree infoFree;
     PRBool isFIPS;
     SFTKSource source;
+    SFTKKeaAlg keaAlg;
 };
 
 struct SFTKTokenObjectStr {

@@ -33,6 +33,25 @@ sftk_kyber_PK11ParamToInternal(CK_ML_KEM_PARAMETER_SET_TYPE pk11ParamSet)
     }
 }
 
+/* The key establishment scheme of an ML-KEM shared secret, for the
+ * hybrid KEM combiner (CKM_NSS_HYBRID_KEM_COMBINE). Kyber (pre-standard)
+ * secrets are not tagged and so can't be used in a hybrid KEM. */
+static SFTKKeaAlg
+sftk_kem_KeaAlg(CK_MECHANISM_TYPE mechanism, CK_ULONG paramSet)
+{
+    if ((mechanism != CKM_ML_KEM) && (mechanism != CKM_NSS_ML_KEM)) {
+        return SFTK_KEA_ALG_NONE;
+    }
+    switch (sftk_kyber_PK11ParamToInternal(paramSet)) {
+        case params_ml_kem768:
+            return SFTK_KEA_ALG_ML_KEM_768;
+        case params_ml_kem1024:
+            return SFTK_KEA_ALG_ML_KEM_1024;
+        default:
+            return SFTK_KEA_ALG_NONE;
+    }
+}
+
 SECItem *
 sftk_kyber_AllocPubKeyItem(KyberParams params, SECItem *pubkey)
 {
@@ -294,6 +313,8 @@ NSC_EncapsulateKey(CK_SESSION_HANDLE hSession,
                 goto cleanup;
             }
 
+            key->keaAlg = sftk_kem_KeaAlg(pMechanism->mechanism, paramSet);
+
             crv = sftk_handleObject(key, session);
             if (crv != CKR_OK) {
                 goto cleanup;
@@ -446,6 +467,8 @@ NSC_DecapsulateKey(CK_SESSION_HANDLE hSession,
             if (crv != CKR_OK) {
                 goto cleanup;
             }
+
+            key->keaAlg = sftk_kem_KeaAlg(pMechanism->mechanism, paramSet);
 
             crv = sftk_handleObject(key, session);
             if (crv != CKR_OK) {

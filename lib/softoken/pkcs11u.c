@@ -1134,6 +1134,7 @@ sftk_NewObject(SFTKSlot *slot)
     object->slot = slot;
     object->isFIPS = sftk_isFIPS(slot->slotID);
     object->source = SFTK_SOURCE_DEFAULT;
+    object->keaAlg = SFTK_KEA_ALG_NONE;
 
     object->refCount = 1;
     sessObject->sessionList.next = NULL;
@@ -1742,6 +1743,7 @@ sftk_CopyObject(SFTKObject *destObject, SFTKObject *srcObject)
 
     destObject->isFIPS = srcObject->isFIPS;
     destObject->source = srcObject->source;
+    destObject->keaAlg = srcObject->keaAlg;
     if (src_so == NULL) {
         return sftk_CopyTokenObject(destObject, srcObject);
     }
@@ -2128,6 +2130,7 @@ sftk_NewTokenObject(SFTKSlot *slot, SECItem *dbKey, CK_OBJECT_HANDLE handle)
     object->slot = slot;
     object->isFIPS = sftk_isFIPS(slot->slotID);
     object->source = SFTK_SOURCE_DEFAULT;
+    object->keaAlg = SFTK_KEA_ALG_NONE;
     object->objectInfo = NULL;
     object->infoFree = NULL;
     if (!hasLocks) {
