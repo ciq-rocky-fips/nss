@@ -1437,6 +1437,13 @@ static const CK_ATTRIBUTE_TYPE mldsaPubKeyAttrs[] = {
 };
 static const CK_ULONG mldsaPubKeyAttrsCount = PR_ARRAY_SIZE(mldsaPubKeyAttrs);
 
+/* the vendor ML-KEM key types carry CKA_NSS_PARAMETER_SET rather than
+ * CKA_PARAMETER_SET; list both and let the missing one be skipped */
+static const CK_ATTRIBUTE_TYPE mlkemPubKeyAttrs[] = {
+    CKA_PARAMETER_SET, CKA_NSS_PARAMETER_SET, CKA_VALUE
+};
+static const CK_ULONG mlkemPubKeyAttrsCount = PR_ARRAY_SIZE(mlkemPubKeyAttrs);
+
 static const CK_ATTRIBUTE_TYPE commonPrivKeyAttrs[] = {
     CKA_DECRYPT, CKA_SIGN, CKA_SIGN_RECOVER, CKA_UNWRAP, CKA_SUBJECT,
     CKA_SENSITIVE, CKA_EXTRACTABLE, CKA_NSS_DB, CKA_PUBLIC_KEY_INFO
@@ -1478,6 +1485,11 @@ static const CK_ATTRIBUTE_TYPE mldsaPrivKeyAttrs[] = {
     CKA_PARAMETER_SET, CKA_VALUE, CKA_SEED
 };
 static const CK_ULONG mldsaPrivKeyAttrsCount = PR_ARRAY_SIZE(mldsaPrivKeyAttrs);
+
+static const CK_ATTRIBUTE_TYPE mlkemPrivKeyAttrs[] = {
+    CKA_PARAMETER_SET, CKA_NSS_PARAMETER_SET, CKA_VALUE, CKA_SEED
+};
+static const CK_ULONG mlkemPrivKeyAttrsCount = PR_ARRAY_SIZE(mlkemPrivKeyAttrs);
 
 static const CK_ATTRIBUTE_TYPE trustAttrs[] = {
     CKA_ISSUER, CKA_SERIAL_NUMBER, CKA_CERT_SHA1_HASH, CKA_CERT_MD5_HASH,
@@ -1578,6 +1590,14 @@ stfk_CopyTokenPrivateKey(SFTKObject *destObject, SFTKTokenObject *src_to)
                                            mldsaPrivKeyAttrsCount);
             break;
 #endif
+#ifndef NSS_DISABLE_KYBER
+        case CKK_NSS_KYBER:
+#endif
+        case CKK_NSS_ML_KEM:
+        case CKK_ML_KEM:
+            crv = stfk_CopyTokenAttributes(destObject, src_to, mlkemPrivKeyAttrs,
+                                           mlkemPrivKeyAttrsCount);
+            break;
         case CKK_DH:
             crv = stfk_CopyTokenAttributes(destObject, src_to, dhPrivKeyAttrs,
                                            dhPrivKeyAttrsCount);
@@ -1644,6 +1664,14 @@ stfk_CopyTokenPublicKey(SFTKObject *destObject, SFTKTokenObject *src_to)
                                            mldsaPubKeyAttrsCount);
             break;
 #endif
+#ifndef NSS_DISABLE_KYBER
+        case CKK_NSS_KYBER:
+#endif
+        case CKK_NSS_ML_KEM:
+        case CKK_ML_KEM:
+            crv = stfk_CopyTokenAttributes(destObject, src_to, mlkemPubKeyAttrs,
+                                           mlkemPubKeyAttrsCount);
+            break;
         case CKK_DH:
             crv = stfk_CopyTokenAttributes(destObject, src_to, dhPubKeyAttrs,
                                            dhPubKeyAttrsCount);
