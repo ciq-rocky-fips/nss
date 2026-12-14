@@ -134,9 +134,9 @@ typedef enum { SSLAppOpRead = 0,
 #ifndef NSS_DISABLE_KYBER
 /* this define is checked against the namedGroup table
  * and compile time asserts kick in if it doesn't match */
-#define SSL_NAMED_GROUP_COUNT 35
+#define SSL_NAMED_GROUP_COUNT 36
 #else
-#define SSL_NAMED_GROUP_COUNT 34
+#define SSL_NAMED_GROUP_COUNT 35
 #endif
 
 /* The maximum DH and RSA bit-length supported. */
@@ -1567,6 +1567,8 @@ extern void ssl_FreeKeyPair(sslKeyPair *keyPair);
 extern sslEphemeralKeyPair *ssl_NewEphemeralKeyPair(
     const sslNamedGroupDef *group,
     SECKEYPrivateKey *privKey, SECKEYPublicKey *pubKey);
+extern sslEphemeralKeyPair *ssl_NewEphemeralKeyPairWithKeys(
+    const sslNamedGroupDef *group, sslKeyPair *keys);
 extern sslEphemeralKeyPair *ssl_CopyEphemeralKeyPair(
     sslEphemeralKeyPair *keyPair);
 extern void ssl_FreeEphemeralKeyPair(sslEphemeralKeyPair *keyPair);

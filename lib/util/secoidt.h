@@ -544,6 +544,7 @@ typedef enum {
     SEC_OID_PRIVATE_3 = 393,
     SEC_OID_PRIVATE_4 = 394,
     SEC_OID_PRIVATE_5 = 395,
+    SEC_OID_PRIVATE_6 = 396,
 
     SEC_OID_TOTAL
 } SECOidTag;

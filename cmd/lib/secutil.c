@@ -4327,6 +4327,7 @@ static const struct SSLNamedGroupString {
     { NAME_AND_LEN("mlkem768secp256r1"), ssl_grp_kem_secp256r1mlkem768 },
     { NAME_AND_LEN("secp384r1mlkem1024"), ssl_grp_kem_secp384r1mlkem1024 },
     { NAME_AND_LEN("mlkem1024secp384r1"), ssl_grp_kem_secp384r1mlkem1024},
+    { NAME_AND_LEN("mlkem1024"), ssl_grp_kem_mlkem1024 },
 };
 
 static const size_t sslNamedGroupStringLen=PR_ARRAY_SIZE(sslNamedGroupStringArray);
