@@ -1872,7 +1872,7 @@ freebl_ML_KEM_Test(KyberParams param_set,
     /* Change one bit in the cipher text */
     ct_item.data[0] ^= 0x01;
     /* Ensure the generated key is all zeros to start with */
-    PORT_Memset(key_reject_item.data, 0, sizeof(key_reject_item.len));
+    PORT_Memset(key_reject_item.data, 0, key_reject_item.len);
     /* Prepare the expected rejected key */
     PORT_Memcpy(key_reject_expected_item.data, key_reject_expected, key_reject_expected_item.len);
 
