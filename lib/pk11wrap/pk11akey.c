@@ -954,6 +954,10 @@ PK11_ExtractPublicKey(PK11SlotInfo *slot, KeyType keyType, CK_OBJECT_HANDLE id)
                     pubKey->u.kyber.params = params_kyber_invalid;
                     break;
             }
+            if (pubKey->u.kyber.params == params_kyber_invalid) {
+                crv = CKR_OBJECT_HANDLE_INVALID;
+                break;
+            }
             crv = pk11_Attr2SecItem(arena, value, &pubKey->u.kyber.publicValue);
             break;
         case mldsaKey:
