@@ -2023,6 +2023,87 @@ TEST_F(SoftokenFipsKemSessionTest, EncapsulateLengthQueryLeavesIndicator) {
   EXPECT_EQ(static_cast<CK_ULONG>(kMlKem768CiphertextLen), ctLen);
   EXPECT_EQ(CKS_NSS_FIPS_OK, LastOpState());
 }
+
+// CKM_NSS_HYBRID_KEM_COMBINE trusts the key establishment tag on its inputs,
+// which relies on their CKA_VALUE being unmodifiable. That only holds for
+// CKO_SECRET_KEY: an ML-KEM shared secret created as CKO_DATA keeps the tag
+// but its value can be replaced, with C_SetAttributeValue or with
+// C_CopyObject and a new value. The combiner must refuse such inputs, or an
+// "approved" hybrid could combine an approved ECDH secret with arbitrary data.
+TEST_F(SoftokenFipsKemSessionTest, HybridCombineRefusesDataObjectKemSecret) {
+  // The classical component: a P-256 ECDH secret (always CKO_SECRET_KEY).
+  ScopedSECKEYPrivateKey cPriv, sPriv;
+  ScopedSECKEYPublicKey cPub, sPub;
+  ASSERT_NO_FATAL_FAILURE(
+      GenEcKeyPair(slot_.get(), SEC_OID_SECG_EC_SECP256R1, cPriv, cPub));
+  ASSERT_NO_FATAL_FAILURE(
+      GenEcKeyPair(slot_.get(), SEC_OID_SECG_EC_SECP256R1, sPriv, sPub));
+  ScopedPK11SymKey dhe(PK11_PubDeriveWithKDF(
+      sPriv.get(), cPub.get(), PR_FALSE, nullptr, nullptr, CKM_ECDH1_DERIVE,
+      CKM_HKDF_DERIVE, CKA_DERIVE, 0, CKD_NULL, nullptr, nullptr));
+  ASSERT_TRUE(dhe) << PORT_ErrorToName(PORT_GetError());
+
+  CK_NSS_HYBRID_KEM_COMBINE_PARAMS params = {};
+  params.scheme = CK_NSS_HYBRID_SECP256R1_MLKEM768;
+  params.hClassicalSecret = PK11_GetSymKeyHandle(dhe.get());
+  CK_MECHANISM combineMech = {CKM_NSS_HYBRID_KEM_COMBINE, &params,
+                              sizeof(params)};
+  CK_OBJECT_CLASS secretClass = CKO_SECRET_KEY;
+  CK_KEY_TYPE keyType = CKK_GENERIC_SECRET;
+  CK_BBOOL ckTrue = CK_TRUE;
+  CK_ATTRIBUTE combineTmpl[] = {{CKA_CLASS, &secretClass, sizeof(secretClass)},
+                                {CKA_KEY_TYPE, &keyType, sizeof(keyType)},
+                                {CKA_DERIVE, &ckTrue, sizeof(ckTrue)}};
+  auto combine = [&](CK_OBJECT_HANDLE kemSecret, CK_OBJECT_HANDLE *out) {
+    *out = CK_INVALID_HANDLE;
+    return funcs_->C_DeriveKey(session_, &combineMech, kemSecret, combineTmpl,
+                               PR_ARRAY_SIZE(combineTmpl), out);
+  };
+
+  CK_MECHANISM kemMech = {CKM_ML_KEM, nullptr, 0};
+  CK_OBJECT_CLASS dataClass = CKO_DATA;
+  CK_ATTRIBUTE dataTmpl[] = {{CKA_CLASS, &dataClass, sizeof(dataClass)}};
+  uint8_t ct[kMlKem768CiphertextLen];
+  CK_ULONG ctLen;
+  uint8_t chosen[32];
+  memset(chosen, 0x41, sizeof(chosen));
+  CK_ATTRIBUTE newValue[] = {{CKA_VALUE, chosen, sizeof(chosen)}};
+  CK_OBJECT_HANDLE combined;
+
+  // Control: the normal CKO_SECRET_KEY output combines and is approved.
+  CK_OBJECT_HANDLE kemKey = CK_INVALID_HANDLE;
+  ctLen = sizeof(ct);
+  ASSERT_EQ(CKR_OK, Encapsulate(CKM_ML_KEM, ct, &ctLen, &kemKey));
+  ASSERT_EQ(CKR_OK, combine(kemKey, &combined));
+  EXPECT_EQ(CKS_NSS_FIPS_OK, KeyState(combined));
+
+  // The same shared secret created as CKO_DATA, value replaced.
+  CK_OBJECT_HANDLE kemData = CK_INVALID_HANDLE;
+  ctLen = sizeof(ct);
+  ASSERT_EQ(CKR_OK, kem_->C_Encapsulate(session_, &kemMech, pub_->pkcs11ID,
+                                         dataTmpl, PR_ARRAY_SIZE(dataTmpl),
+                                         &kemData, ct, &ctLen));
+  ASSERT_EQ(CKR_OK,
+            funcs_->C_SetAttributeValue(session_, kemData, newValue, 1));
+  EXPECT_EQ(CKR_KEY_TYPE_INCONSISTENT, combine(kemData, &combined));
+  EXPECT_EQ(static_cast<CK_OBJECT_HANDLE>(CK_INVALID_HANDLE), combined);
+
+  // A CKO_DATA copy carrying a new value.
+  CK_OBJECT_HANDLE kemData2 = CK_INVALID_HANDLE;
+  CK_OBJECT_HANDLE copy = CK_INVALID_HANDLE;
+  ctLen = sizeof(ct);
+  ASSERT_EQ(CKR_OK, kem_->C_Encapsulate(session_, &kemMech, pub_->pkcs11ID,
+                                         dataTmpl, PR_ARRAY_SIZE(dataTmpl),
+                                         &kemData2, ct, &ctLen));
+  ASSERT_EQ(CKR_OK,
+            funcs_->C_CopyObject(session_, kemData2, newValue, 1, &copy));
+  EXPECT_EQ(CKR_KEY_TYPE_INCONSISTENT, combine(copy, &combined));
+  EXPECT_EQ(static_cast<CK_OBJECT_HANDLE>(CK_INVALID_HANDLE), combined);
+
+  // An unmodified CKO_DATA output is refused as well.
+  EXPECT_EQ(CKR_KEY_TYPE_INCONSISTENT, combine(kemData2, &combined));
+  EXPECT_EQ(static_cast<CK_OBJECT_HANDLE>(CK_INVALID_HANDLE), combined);
+}
 #endif
 
 }  // namespace nss_test

@@ -9197,8 +9197,14 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
             }
 
             /* The ML-KEM secret must be the full output of the scheme's
-             * ML-KEM parameter set. */
-            if ((sourceKey->source != SFTK_SOURCE_KEA) ||
+             * ML-KEM parameter set. It must also be a secret key: the
+             * key establishment tag relies on CKA_VALUE being
+             * unmodifiable, which is only true for CKO_SECRET_KEY. An
+             * encapsulate/decapsulate output created as CKO_DATA keeps
+             * its tag but its CKA_VALUE can be changed (C_SetAttributeValue,
+             * or C_CopyObject with a new value). */
+            if ((sourceKey->objclass != CKO_SECRET_KEY) ||
+                (sourceKey->source != SFTK_SOURCE_KEA) ||
                 (sourceKey->keaAlg != kemAlg)) {
                 crv = CKR_KEY_TYPE_INCONSISTENT;
                 break;
@@ -9227,8 +9233,10 @@ NSC_DeriveKey(CK_SESSION_HANDLE hSession,
             }
 
             /* The classical secret must be the full, unmodified shared
-             * secret of the scheme's curve. */
-            if ((classicalKey->source != SFTK_SOURCE_KEA) ||
+             * secret of the scheme's curve, and a secret key (see the
+             * ML-KEM secret above). */
+            if ((classicalKey->objclass != CKO_SECRET_KEY) ||
+                (classicalKey->source != SFTK_SOURCE_KEA) ||
                 (classicalKey->keaAlg != classicalAlg)) {
                 sftk_FreeObject(classicalKey);
                 crv = CKR_KEY_TYPE_INCONSISTENT;
